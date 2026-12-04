@@ -38,31 +38,6 @@ static void frame_wrap(cui_ctx *ui, void (*body)(cui_ctx *ui)) {
 
 #define SCENE(name) static void body_##name(cui_ctx *ui); static void scene_##name(cui_ctx *ui, int f) { if (f < 0) return; frame_wrap(ui, body_##name); } static void body_##name(cui_ctx *ui)
 
-/* Public canvas API: the same shadow, clipped by default or given paint room. */
-static void paint_canvas_outset_shot(cui_ctx *ui, cui_rect r, void *user) {
-    (void)user;
-    cui_corners radius = CUI_CORNERS(r.h * 0.5f);
-    cui_draw_shadow(ui, r, radius, 20, 0, (cui_vec2){ 0, 6 }, CUI_RGBA(0x00000060));
-    cui_draw_rect_border(ui, r, radius, CUI_COLOR_SURFACE_RAISED, CUI_COLOR_BORDER, 1);
-    cui_draw_text(ui, CUI_FONT_MEDIUM, 14, (cui_vec2){ r.x + 24, r.y + 15 },
-                  CUI_COLOR_FOREGROUND, "Custom canvas", -1);
-}
-
-SCENE(canvas_outset) {
-    cui_row(ui, .gap = 64) {
-        for (int k = 0; k < 2; k++) {
-            cui_push_id_int(ui, k);
-            cui_column(ui, .gap = 32) {
-                cui_label(ui, k ? "paint_outset = 36" : "Default canvas clip");
-                cui_canvas_ex(ui, "surface", CUI_PX(176), CUI_PX(48),
-                              paint_canvas_outset_shot, NULL, 0,
-                              &(cui_canvas_opts){ .paint_outset = k ? 36 : 0 });
-            }
-            cui_pop_id(ui);
-        }
-    }
-}
-
 SCENE(buttons) {
     cui_row(ui, .gap = 8, .wrap = true) {
         cui_button(ui, "Primary", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLUS);
@@ -4659,6 +4634,31 @@ static void cb_canvas(cui_ctx *ui, const char *id, bool people, cui_node_view *v
 SCENE(live_cursors) { cb_canvas(ui, "prompt", true, &cb_view, 360); }
 
 static cui_node_view cb_view2;
+/* Public canvas API: the same shadow, clipped by default or given paint room. */
+static void paint_canvas_outset_shot(cui_ctx *ui, cui_rect r, void *user) {
+    (void)user;
+    cui_corners radius = CUI_CORNERS(r.h * 0.5f);
+    cui_draw_shadow(ui, r, radius, 20, 0, (cui_vec2){ 0, 6 }, CUI_RGBA(0x00000060));
+    cui_draw_rect_border(ui, r, radius, CUI_COLOR_SURFACE_RAISED, CUI_COLOR_BORDER, 1);
+    cui_draw_text(ui, CUI_FONT_MEDIUM, 14, (cui_vec2){ r.x + 24, r.y + 15 },
+                  CUI_COLOR_FOREGROUND, "Custom canvas", -1);
+}
+
+SCENE(canvas_outset) {
+    cui_row(ui, .gap = 64) {
+        for (int k = 0; k < 2; k++) {
+            cui_push_id_int(ui, k);
+            cui_column(ui, .gap = 32) {
+                cui_label(ui, k ? "paint_outset = 36" : "Default canvas clip");
+                cui_canvas_ex(ui, "surface", CUI_PX(176), CUI_PX(48),
+                              paint_canvas_outset_shot, NULL, 0,
+                              &(cui_canvas_opts){ .paint_outset = k ? 36 : 0 });
+            }
+            cui_pop_id(ui);
+        }
+    }
+}
+
 static void body_canvas_controls(cui_ctx *ui) { cb_canvas(ui, "zoomed", false, &cb_view2, 320); }
 /* one step out from the rail */
 static void scene_canvas_controls(cui_ctx *ui, int f) {
