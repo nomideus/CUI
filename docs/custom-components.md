@@ -43,6 +43,32 @@ if (c.pressed) level = c.mouse.x / c.rect.w;
 
 The user data is shallow-copied (pass `sizeof`), because painting happens at the end of the frame. If it contains pointers to temporary data, use `cui_frame_strdup` or `cui_frame_alloc` to keep the pointed-to data alive through paint. A zero or unrepresentable allocation size returns `NULL` without consuming frame memory. `cui_canvas_result` has `rect`, `hovered`, `pressed`, `clicked` and `mouse`. `rect` is where the canvas was in the previous frame's layout, in window points, and `mouse` is the pointer relative to its top-left corner. The paint callback gets this frame's final rectangle, which differs from `rect` when the canvas moved or resized; for hits kept in window coordinates, use `cui_mouse_pos`. The canvas clips to its rectangle.
 
+### Shadows and other paint outside the canvas
+
+A canvas clips its painter to the layout rectangle by default. To draw a
+shadow or focus ring beyond that rectangle, opt in to `paint_outset`:
+
+```c
+const cui_canvas_opts opts = { .paint_outset = 36 };
+cui_canvas_ex(ui, "surface", CUI_PX(176), CUI_PX(48),
+              paint_surface, NULL, 0, &opts);
+```
+
+The outset is measured in window points on each side and follows the
+canvas's transform and display scale. Pick enough room for what the painter
+emits; it does not calculate the extent of a shadow. The callback still
+receives the original layout rectangle, and layout, pointer hits and keyboard
+focus are unchanged. Explicit clips, scrolling ancestors and the viewport
+still limit the paint. Zero, negative and non-finite values keep the default
+clip. An unclipped wrapper does not hide a canvas whose outer paint alone
+reaches the viewport.
+
+The left canvas keeps the default clip; the right opts into 36 points of
+paint room. Both reserve and respond within the same 176 by 48 point box.
+
+![Canvas paint bounds, light](images/components/canvas-outset.png)
+![Canvas paint bounds, dark](images/components/canvas-outset-dark.png)
+
 ### Keyboard focus
 
 Pass `cui_canvas_ex` the option `.focusable = true` to make the canvas a

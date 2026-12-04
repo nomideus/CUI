@@ -5367,6 +5367,8 @@ CUI_API cui_canvas_result cui_canvas(cui_ctx *ui, const char *id, cui_size width
 typedef struct cui_canvas_opts {
     bool focusable;       /* Tab stop; with keyboard focus Enter or Space clicks it */
     bool component_input; /* requires focusable; the host routes keys instead of button activation */
+    float paint_outset;   /* points to paint outside the canvas on each side, still clipped by ancestors;
+                            zero (also negative or non-finite) keeps the canvas clip. Layout and hits do not grow. */
 } cui_canvas_opts;
 CUI_API cui_canvas_result cui_canvas_ex(cui_ctx *ui, const char *id, cui_size width, cui_size height, cui_paint_fn paint, const void *user, size_t user_size, const cui_canvas_opts *opts);
 /* Request focus for a submitted canvas with component_input enabled. The last
