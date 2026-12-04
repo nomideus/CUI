@@ -130,3 +130,16 @@ Both request new frames while moving and stop when settled, so idle apps stay id
 
 For fully custom widgets, use the canvas result or `cui_last_hovered`. Hit testing uses the rectangles from the previous frame and honours overlays: a component under an open dialog or menu never sees the mouse. Built-in components manage their keyboard focus and focus ring. Custom canvases
 can opt into [keyboard focus](#keyboard-focus) and [wheel input](#wheel-input).
+
+## Rounded content clips
+
+Inside a paint callback, constrain all drawing to a component's rounded shape:
+
+```c
+cui_push_clip_rounded(ui, r, CUI_CORNERS(12));
+cui_draw_image(ui, texture, r, (cui_rect){0, 0, 1, 1}, CUI_CORNERS(0), CUI_RGB(0xffffff));
+cui_draw_text(ui, CUI_FONT_BODY, 14, (cui_vec2){r.x + 8, r.y + 8}, CUI_COLOR_TEXT, "Preview", -1);
+cui_pop_clip(ui);
+```
+
+An annotation drawn in the same scope receives the same clip as the image. Draw any shadow that should extend beyond the rounded content before pushing this clip, while respecting the callback's existing canvas and ancestor clips. The clip does not enlarge the canvas or change hit testing. Nest at most three rounded masks, and balance every push with `cui_pop_clip`; see [Clip scopes](rendering.md#clip-scopes) for overflow behavior and renderer requirements.

@@ -14,14 +14,20 @@ typedef struct cui_draw_data {
     cui_texture font_atlas;
 } cui_draw_data;
 
+typedef struct cui_round_clip { cui_rect rect; cui_corners radius; } cui_round_clip;
+
 typedef struct cui_draw_cmd {
     cui_rect clip;            /* scissor in pixels, top left origin */
     cui_texture texture;      /* 0 = font atlas */
     uint32_t index_offset, index_count;
+    int round_clip_count;
+    cui_round_clip round_clips[CUI_MAX_ROUNDED_CLIPS];
 } cui_draw_cmd;
 ```
 
-Draw commands in order. Each command changes at most the scissor and the texture, so a typical frame is a handful of draw calls.
+Draw commands in order. Each command carries its scissor, texture and rounded clip masks. Adjacent commands merge only when these match. `round_clip_count == 0` means no rounded mask. Mask rectangles and radii use physical pixels after DPI scaling and the current drawing transform.
+
+Adding these fields changes the public `cui_draw_cmd` ABI and requires a minor release and rebuilding consumers. Custom renderers must apply the masks to every shading mode; ignoring them exposes content outside rounded corners. The vertex format is unchanged.
 
 ## Vertex format (64 bytes)
 
@@ -52,7 +58,15 @@ Dither vertices carry the cell grid in `u, v` (in cells, interpolated), the dens
 
 ## Clip scopes
 
-`cui_push_clip` intersects a rectangle with the current clip; `cui_pop_clip` restores its parent. The stack holds the viewport plus 63 nested clips, including clips used by components. At the limit, an excess push keeps the current clip, and its matching pop leaves the stored parent in place. Always balance pushes and pops; the stack resets at the next frame.
+`cui_push_clip` intersects a rectangle with the current clip; `cui_pop_clip` restores its parent. The stack holds the viewport plus 63 nested clips, including clips used by components. At the limit, an excess push suppresses drawing until its matching pop; the stored parent remains intact. This changes the previous overflow policy, which continued drawing with the last stored clip. Always balance pushes and pops; the stack resets at the next frame.
+
+`cui_push_clip_rounded(ui, rect, radius)` adds a rounded rectangle to this same stack. Arguments use logical points and follow the current transform. Each radius is clamped to half the shorter rectangle dimension. An ordinary rectangular push retains rounded ancestors; `cui_pop_clip` restores both kinds of clip. Clipping changes painting, not layout or hit testing.
+
+`CUI_MAX_ROUNDED_CLIPS` is fixed at three simultaneous rounded ancestors, even when their geometry is identical. A fourth mask creates an empty clip until popped. Exceeding either the rounded-mask limit or the total stack limit emits one diagnostic per context. This fail-closed policy avoids exposing content when a requested clip cannot be represented.
+
+For each fragment, compute each rounded rectangle's signed distance in physical pixels and intersect its coverage with `min(coverage, clamp(0.5 - distance, 0, 1))`. Multiply the final premultiplied RGBA by that coverage, including solid geometry, text, borders, images, shadows and dither. Using `min` avoids darkening the antialiased boundary when a mask is repeated. Software incremental damage includes mask geometry.
+
+The GPU constants contain `(viewport_width, viewport_height, clip_count, 0)`, three rectangle vectors and three radius vectors: 28 floats, or 112 bytes. Metal, Vulkan and D3D12 use fragment positions with a top-left origin; OpenGL converts `gl_FragCoord.y` using framebuffer height. The implementations use per-command constants without offscreen mask textures.
 
 The blue outline below marks a stored parent clip. After an excess push and its matching pop, the orange fill stays inside it.
 
@@ -80,6 +94,7 @@ void main() {
 
 // fragment
 uniform sampler2D u_tex;
+uniform vec4 u_round_clip[7]; // viewport/count, 3 rects, 3 radii
 float sd_rrect(vec2 p, vec2 b, vec4 r) {           // r = (tl, tr, br, bl), y down
     float rr = p.x < 0.0 ? (p.y < 0.0 ? r.x : r.w) : (p.y < 0.0 ? r.y : r.z);
     rr = min(rr, min(b.x, b.y));
@@ -97,28 +112,39 @@ float bayer8(vec2 p) {                             // 8x8 Bayer threshold of cel
     int m = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2);
     return (float(m) + 0.5) / 64.0;
 }
+float round_coverage(vec2 p) {
+    float coverage = 1.0;
+    for (int k = 0; k < 3; ++k) {
+        if (k >= int(u_round_clip[0].z)) break;
+        vec4 r = u_round_clip[1 + k];
+        float d = sd_rrect(p - r.xy - r.zw * 0.5, r.zw * 0.5, u_round_clip[4 + k]);
+        coverage = min(coverage, clamp(0.5 - d, 0.0, 1.0));
+    }
+    return coverage;
+}
 void main() {
+    float mask = round_coverage(vec2(gl_FragCoord.x, u_round_clip[0].y - gl_FragCoord.y));
     int mode = int(v_params.y + 0.5);
     vec4 c = v_color;
-    if (mode == 4) { frag = vec4(c.rgb * c.a, c.a); return; }
-    if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a); return; }
+    if (mode == 4) { frag = vec4(c.rgb * c.a, c.a) * mask; return; }
+    if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a) * mask; return; }
     float d = sd_rrect(v_local, v_half, v_radii);
     if (mode == 1) {
         float outer = clamp(0.5 - d, 0.0, 1.0);
         float inner = v_params.x > 0.0 ? clamp(0.5 - (d + v_params.x), 0.0, 1.0) : outer;
         float fa = c.a * inner, ba = v_bcolor.a * (outer - inner);
-        frag = vec4(c.rgb * fa + v_bcolor.rgb * ba, fa + ba);
+        frag = vec4(c.rgb * fa + v_bcolor.rgb * ba, fa + ba) * mask;
     } else if (mode == 2) {
         float a = c.a * 0.5 * (1.0 - erf_(d / (max(v_params.x, 0.01) * 1.41421356)));
-        frag = vec4(c.rgb * a, a);
+        frag = vec4(c.rgb * a, a) * mask;
     } else if (mode == 5) {
         float t = bayer8(v_uv);
         float k = t >= v_params.x && t < c.a ? v_bcolor.a * clamp(0.5 - d, 0.0, 1.0) : 0.0;
-        frag = vec4(v_bcolor.rgb * k, k);
+        frag = vec4(v_bcolor.rgb * k, k) * mask;
     } else {
         float k = c.a * clamp(0.5 - d, 0.0, 1.0);
         vec4 t = texture(u_tex, v_uv);
-        frag = vec4(t.rgb * t.a * c.rgb * k, t.a * k);
+        frag = vec4(t.rgb * t.a * c.rgb * k, t.a * k) * mask;
     }
 }
 ```

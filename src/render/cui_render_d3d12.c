@@ -30,7 +30,7 @@
 #define CUI__T12_TEX_CAP 4096       /* textures alive at once */
 
 static const char cui__d3d12_hlsl[] =
-"cbuffer Globals : register(b0) { float2 u_viewport; };\n"
+"cbuffer Globals : register(b0) { float4 viewport_count; float4 clip_rects[3]; float4 clip_radii[3]; };\n"
 "Texture2D u_tex : register(t0);\n"
 "SamplerState u_smp : register(s0);\n"
 "struct VI {\n"
@@ -46,7 +46,7 @@ static const char cui__d3d12_hlsl[] =
 "  VO o;\n"
 "  o.uv = i.uv; o.local = i.local; o.half_ = i.half_; o.radii = i.radii;\n"
 "  o.params = i.params; o.color = i.color; o.bcolor = i.bcolor;\n"
-"  o.pos = float4(i.pos.x / u_viewport.x * 2.0 - 1.0, 1.0 - i.pos.y / u_viewport.y * 2.0, 0.0, 1.0);\n"
+"  o.pos = float4(i.pos.x / viewport_count.x * 2.0 - 1.0, 1.0 - i.pos.y / viewport_count.y * 2.0, 0.0, 1.0);\n"
 "  return o;\n"
 "}\n"
 "float sd_rrect(float2 p, float2 b, float4 r) {\n"
@@ -68,32 +68,44 @@ static const char cui__d3d12_hlsl[] =
 "  int m = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2);\n"
 "  return (float(m) + 0.5) / 64.0;\n"
 "}\n"
+"float round_coverage(float2 p) {\n"
+"  float coverage = 1.0;\n"
+"  for (int k = 0; k < 3; ++k) {\n"
+"    if (k >= int(viewport_count.z)) break;\n"
+"    float4 r = clip_rects[k];\n"
+"    float d = sd_rrect(p - r.xy - r.zw * 0.5, r.zw * 0.5, clip_radii[k]);\n"
+"    coverage = min(coverage, clamp(0.5 - d, 0.0, 1.0));\n"
+"  }\n"
+"  return coverage;\n"
+"}\n"
 "float4 ps_main(VO i) : SV_Target {\n"
+"  float mask = round_coverage(i.pos.xy);\n"
 "  int mode = int(i.params.y + 0.5);\n"
 "  float4 c = i.color;\n"
-"  if (mode == 4) return float4(c.rgb * c.a, c.a);\n"
-"  float4 t = u_tex.SampleLevel(u_smp, i.uv, 0);\n"   /* (textures have one level) */
-"  if (mode == 0) { float a = c.a * t.r; return float4(c.rgb * a, a); }\n"
+"  if (mode == 4) return float4(c.rgb * c.a, c.a) * mask;\n"
+"  float4 t = u_tex.SampleLevel(u_smp, i.uv, 0);\n"
+"  if (mode == 0) { float a = c.a * t.r; return float4(c.rgb * a, a) * mask; }\n"
 "  float d = sd_rrect(i.local, i.half_, i.radii);\n"
 "  if (mode == 1) {\n"
 "    float outer = clamp(0.5 - d, 0.0, 1.0);\n"
 "    float bw = i.params.x;\n"
 "    float inner = bw > 0.0 ? clamp(0.5 - (d + bw), 0.0, 1.0) : outer;\n"
 "    float fa = c.a * inner, ba = i.bcolor.a * (outer - inner);\n"
-"    return float4(c.rgb * fa + i.bcolor.rgb * ba, fa + ba);\n"
+"    return float4(c.rgb * fa + i.bcolor.rgb * ba, fa + ba) * mask;\n"
 "  } else if (mode == 2) {\n"
 "    float s = max(i.params.x, 0.01);\n"
 "    float a = c.a * 0.5 * (1.0 - erf_(d / (s * 1.41421356)));\n"
-"    return float4(c.rgb * a, a);\n"
+"    return float4(c.rgb * a, a) * mask;\n"
 "  } else if (mode == 5) {\n"
 "    float th = bayer8(i.uv);\n"
 "    float k = th >= i.params.x && th < c.a ? i.bcolor.a * clamp(0.5 - d, 0.0, 1.0) : 0.0;\n"
-"    return float4(i.bcolor.rgb * k, k);\n"
+"    return float4(i.bcolor.rgb * k, k) * mask;\n"
 "  }\n"
 "  float cov = clamp(0.5 - d, 0.0, 1.0);\n"
 "  float k = c.a * cov;\n"
-"  return float4(t.rgb * t.a * c.rgb * k, t.a * k);\n"
-"}\n";
+"  return float4(t.rgb * t.a * c.rgb * k, t.a * k) * mask;\n"
+"}\n"
+;
 
 typedef struct cui__d3d12_buffer {      /* a mapped buffer */
     ID3D12Resource *res;
@@ -398,13 +410,13 @@ static ID3DBlob *cui__d3d12_compile(const char *entry, const char *target) {
 
 static bool cui__d3d12_pipeline(cui_gpu_renderer *r) {
     ID3D12Device *dev = r->device;
-    /* b0 root constants (the viewport), t0 a table of one texture, s0 static (linear, clamp) */
+    /* b0 root constants (viewport and rounded clips), t0 a table of one texture, s0 static (linear, clamp) */
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
     D3D12_ROOT_PARAMETER params[2];
     memset(params, 0, sizeof params);
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.Num32BitValues = 4;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    params[0].Constants.Num32BitValues = 4 + 8 * CUI_MAX_ROUNDED_CLIPS;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable.NumDescriptorRanges = 1;
     params[1].DescriptorTable.pDescriptorRanges = &range;
@@ -672,7 +684,6 @@ static bool cui__d3d12_draw(cui_gpu_renderer *r, const cui__d3d12_frame *f, cons
     D3D12_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 };
     D3D12_VERTEX_BUFFER_VIEW vbv = { vva, (UINT)vbytes, sizeof(cui_vertex) };
     D3D12_INDEX_BUFFER_VIEW ibv = { iva, (UINT)ibytes, DXGI_FORMAT_R32_UINT };
-    float viewport[4] = { (float)W, (float)H, 0, 0 };
     cmd->lpVtbl->RSSetViewports(cmd, 1, &vp);
     cmd->lpVtbl->SetDescriptorHeaps(cmd, 1, &r->srv_heap);
     cmd->lpVtbl->SetGraphicsRootSignature(cmd, r->root);
@@ -680,7 +691,6 @@ static bool cui__d3d12_draw(cui_gpu_renderer *r, const cui__d3d12_frame *f, cons
     cmd->lpVtbl->IASetPrimitiveTopology(cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->lpVtbl->IASetVertexBuffers(cmd, 0, 1, &vbv);
     cmd->lpVtbl->IASetIndexBuffer(cmd, &ibv);
-    cmd->lpVtbl->SetGraphicsRoot32BitConstants(cmd, 0, 4, viewport, 0);
     int bound = -1;
     for (int i = 0; i < dd->command_count; i++) {
         const cui_draw_cmd *c = &dd->commands[i];
@@ -694,6 +704,12 @@ static bool cui__d3d12_draw(cui_gpu_renderer *r, const cui__d3d12_frame *f, cons
         if (x1 <= x0 || y1 <= y0) continue;
         D3D12_RECT sc = { x0, y0, x1, y1 };
         cmd->lpVtbl->RSSetScissorRects(cmd, 1, &sc);
+        float globals[4 + 8 * CUI_MAX_ROUNDED_CLIPS] = { (float)W, (float)H, (float)c->round_clip_count, 0 };
+        for (int k = 0; k < c->round_clip_count; k++) {
+            memcpy(globals + 4 + k * 4, &c->round_clips[k].rect, sizeof(cui_rect));
+            memcpy(globals + 4 + CUI_MAX_ROUNDED_CLIPS * 4 + k * 4, &c->round_clips[k].radius, sizeof(cui_corners));
+        }
+        cmd->lpVtbl->SetGraphicsRoot32BitConstants(cmd, 0, 4 + 8 * CUI_MAX_ROUNDED_CLIPS, globals, 0);
         cui_texture t = c->texture ? c->texture : dd->font_atlas;
         int slot = (int)t - 1;
         if (slot < 0 || slot >= r->tex_count || !r->tex[slot].res) slot = r->none;
