@@ -12746,6 +12746,56 @@ static void test_punctuation_keys(void) {
     cui_destroy(ui);
 }
 
+/* Clip overflow must not let a matching pop remove a stored ancestor. */
+static void check_clip_bounds(cui_ctx *ui, cui_rect expected, float scale) {
+    cui_draw_rect(ui, (cui_rect){ 0, 0, 100, 100 }, CUI_CORNERS(0), CUI_RGB(0xff0000));
+    cui_end_frame(ui);
+    const cui_draw_data *dd = cui_get_draw_data(ui);
+    CHECK(dd->command_count == 1);
+    if (dd->command_count != 1) return;
+    cui_rect actual = dd->commands[0].clip;
+    CHECK_NEAR(actual.x, expected.x * scale, 0.01);
+    CHECK_NEAR(actual.y, expected.y * scale, 0.01);
+    CHECK_NEAR(actual.w, expected.w * scale, 0.01);
+    CHECK_NEAR(actual.h, expected.h * scale, 0.01);
+}
+
+static void test_clip_overflow(void) {
+    printf("clip stack: excess pushes and pops preserve ancestor clips\n");
+    cui_ctx *ui = new_ctx();
+    cui_rect full = { 0, 0, 100, 100 }, parent = { 10, 10, 20, 20 };
+    for (int scale = 1; scale <= 2; scale++) {
+        cui_set_viewport(ui, 100, 100, (float)scale);
+        for (int excess = 1; excess <= 4; excess += 3) {
+            for (int stage = 0; stage < 4; stage++) {
+                cui_begin_frame(ui, 0);
+                /* The viewport occupies the first of 64 stack entries. */
+                for (int i = 0; i < 62; i++) cui_push_clip(ui, full);
+                cui_push_clip(ui, parent);
+                if (stage > 0) {
+                    for (int i = 0; i < excess; i++) cui_push_clip(ui, (cui_rect){ 15, 15, 10, 10 });
+                    for (int i = 0; i < excess; i++) cui_pop_clip(ui);
+                }
+                if (stage >= 2) cui_pop_clip(ui);
+                if (stage == 3) {
+                    /* Extra pops must leave the viewport in place. */
+                    for (int i = 0; i < 66; i++) cui_pop_clip(ui);
+                }
+                check_clip_bounds(ui, stage < 2 ? parent : full, (float)scale);
+            }
+        }
+        /* A fresh frame also clears unmatched overflow bookkeeping. */
+        cui_begin_frame(ui, 0);
+        for (int i = 0; i < 70; i++) cui_push_clip(ui, parent);
+        cui_end_frame(ui);
+        cui_begin_frame(ui, 0);
+        cui_push_clip(ui, parent);
+        cui_pop_clip(ui);
+        check_clip_bounds(ui, full, (float)scale);
+    }
+    cui_destroy(ui);
+}
+
 /** Share one software renderer across the test contexts and return a failing
  * exit status to CTest if any check in the suite fails. */
 int main(void) {
@@ -12922,6 +12972,7 @@ int main(void) {
     test_sankey_link_click();
     test_gantt_state();
     test_renderer();
+    test_clip_overflow();
     test_scroll_fade();
     test_pretty_wrap();
     test_truncated_tooltip();

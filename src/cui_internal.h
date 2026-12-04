@@ -208,7 +208,7 @@ typedef struct cui_draw_list {
     cui_vertex *vtx; int vtx_count, vtx_cap;
     uint32_t *idx; int idx_count, idx_cap;
     cui_draw_cmd *cmd; int cmd_count, cmd_cap;
-    cui_rect clip_stack[64]; int clip_depth;
+    cui_rect clip_stack[64]; int clip_depth, clip_overflow;
     cui_xform xform_stack[32]; int xform_depth;
     cui_texture cur_tex;
 } cui_draw_list;

@@ -50,6 +50,19 @@ All fields except `x, y, u, v, lx, ly, color` are the same for every vertex of a
 
 Dither vertices carry the cell grid in `u, v` (in cells, interpolated), the density in `color.a` (interpolated) and a floor in `border`. Each cell is either the dot color or nothing, so the dither components (the dither progress bar, the pattern meter, dither area fills and the veil) look the same in every renderer. A renderer that skips mode 5 still draws everything else.
 
+## Clip scopes
+
+`cui_push_clip` intersects a rectangle with the current clip; `cui_pop_clip` restores its parent. The stack holds the viewport plus 63 nested clips, including clips used by components. At the limit, an excess push keeps the current clip, and its matching pop leaves the stored parent in place. Always balance pushes and pops; the stack resets at the next frame.
+
+The blue outline below marks a stored parent clip. After an excess push and its matching pop, the orange fill stays inside it.
+
+| Before | After |
+| --- | --- |
+| ![Light before](images/rendering/clip-overflow-before.png) | ![Light after](images/rendering/clip-overflow.png) |
+| ![Dark before](images/rendering/clip-overflow-before-dark.png) | ![Dark after](images/rendering/clip-overflow-dark.png) |
+
+Regenerate the current result with `./build/tests/cui_component_shots /tmp/cui-shots clip-overflow`.
+
 ## Reference shader (GLSL 330)
 
 ```glsl
