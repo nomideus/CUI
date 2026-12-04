@@ -327,6 +327,8 @@ typedef struct cui_node {
     float tx, ty;             /* translation */
 
     /* custom paint */
+    float paint_outset;             /* canvas painting only, not layout or hits */
+    bool has_outset_descendant;     /* do not cull a subtree whose child can paint beyond it */
     cui__paint_fn paint;
     cui__text_fx_fn text_fx;
     void *text_fx_data;
