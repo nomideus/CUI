@@ -5345,10 +5345,19 @@ CUI_API void cui_draw_arc(cui_ctx *ui, cui_vec2 center, float radius, float a0, 
 CUI_API void cui_draw_text(cui_ctx *ui, cui_font font, float size, cui_vec2 pos, cui_color color, const char *text, int len);
 CUI_API void cui_draw_icon(cui_ctx *ui, const char *icon, cui_rect r, float size, cui_color color);
 CUI_API void cui_draw_image(cui_ctx *ui, cui_texture tex, cui_rect r, cui_rect uv, cui_corners radius, cui_color tint);
-/* Intersect with the current clip. At most 63 nested clips (including those
- * used by components) are stored; excess pushes keep the current clip, and
- * their matching pops leave stored clips intact. Each frame resets the stack. */
+/* Intersect with the current clip. The stack stores the viewport and 63 nested
+ * clips, including those used by components. Excess pushes suppress drawing
+ * until their matching pops; each frame resets the stack. */
 CUI_API void cui_push_clip(cui_ctx *ui, cui_rect r);
+/* Rounded clips constrain every drawing primitive, including text and shadows.
+ * They intersect ancestor clips; cui_pop_clip restores both kinds of clip.
+ * Up to CUI_MAX_ROUNDED_CLIPS rounded ancestors are supported within the
+ * shared clip stack. Exceeding either limit suppresses drawing until popped
+ * and reports the limit once per context. Radii are clamped to the rectangle.
+ * Inputs use logical points and follow the current drawing transform.
+ * Clipping affects painting only, not layout or hit testing. */
+#define CUI_MAX_ROUNDED_CLIPS 3
+CUI_API void cui_push_clip_rounded(cui_ctx *ui, cui_rect r, cui_corners radius);
 CUI_API void cui_pop_clip(cui_ctx *ui);
 
 /* Canvas: a box of the given size that you paint yourself. The callback
@@ -5446,11 +5455,18 @@ typedef struct cui_vertex {
     cui_color border_color;
 } cui_vertex;
 
+typedef struct cui_round_clip {
+    cui_rect rect;             /* physical pixels, including transforms */
+    cui_corners radius;        /* physical pixels */
+} cui_round_clip;
+
 typedef struct cui_draw_cmd {
     cui_rect clip;         /* pixels */
     cui_texture texture;   /* 0 = font atlas */
     uint32_t index_offset;
     uint32_t index_count;
+    int round_clip_count;      /* 0..CUI_MAX_ROUNDED_CLIPS; 0 preserves unmasked drawing */
+    cui_round_clip round_clips[CUI_MAX_ROUNDED_CLIPS];
 } cui_draw_cmd;
 
 typedef struct cui_draw_data {

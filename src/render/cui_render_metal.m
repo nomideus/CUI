@@ -29,6 +29,7 @@
 static const char cui__mtl_msl[] =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
+"struct Globals { float4 viewport_count; float4 rects[3]; float4 radii[3]; };\n"
 "struct VI {\n"
 "  float2 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; float2 local [[attribute(2)]]; float2 half_ [[attribute(3)]];\n"
 "  float4 radii [[attribute(4)]]; float2 params [[attribute(5)]]; float4 color [[attribute(6)]]; float4 bcolor [[attribute(7)]];\n"
@@ -63,32 +64,44 @@ static const char cui__mtl_msl[] =
 "  int m = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2);\n"
 "  return (float(m) + 0.5) / 64.0;\n"
 "}\n"
-"fragment float4 ps_main(VO i [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
+"float round_coverage(float2 p, constant Globals &g) {\n"
+"  float coverage = 1.0;\n"
+"  for (int k = 0; k < 3; ++k) {\n"
+"    if (k >= int(g.viewport_count.z)) break;\n"
+"    float4 r = g.rects[k];\n"
+"    float d = sd_rrect(p - r.xy - r.zw * 0.5, r.zw * 0.5, g.radii[k]);\n"
+"    coverage = min(coverage, clamp(0.5 - d, 0.0, 1.0));\n"
+"  }\n"
+"  return coverage;\n"
+"}\n"
+"fragment float4 ps_main(VO i [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]], constant Globals &g [[buffer(1)]]) {\n"
+"  float mask = round_coverage(i.pos.xy, g);\n"
 "  int mode = int(i.params.y + 0.5);\n"
 "  float4 c = i.color;\n"
-"  if (mode == 4) return float4(c.rgb * c.a, c.a);\n"
-"  float4 t = tex.sample(smp, i.uv, level(0.0));\n"   /* (textures have one level) */
-"  if (mode == 0) { float a = c.a * t.r; return float4(c.rgb * a, a); }\n"
+"  if (mode == 4) return float4(c.rgb * c.a, c.a) * mask;\n"
+"  float4 t = tex.sample(smp, i.uv, level(0.0));\n"
+"  if (mode == 0) { float a = c.a * t.r; return float4(c.rgb * a, a) * mask; }\n"
 "  float d = sd_rrect(i.local, i.half_, i.radii);\n"
 "  if (mode == 1) {\n"
 "    float outer = clamp(0.5 - d, 0.0, 1.0);\n"
 "    float bw = i.params.x;\n"
 "    float inner = bw > 0.0 ? clamp(0.5 - (d + bw), 0.0, 1.0) : outer;\n"
 "    float fa = c.a * inner, ba = i.bcolor.a * (outer - inner);\n"
-"    return float4(c.rgb * fa + i.bcolor.rgb * ba, fa + ba);\n"
+"    return float4(c.rgb * fa + i.bcolor.rgb * ba, fa + ba) * mask;\n"
 "  } else if (mode == 2) {\n"
 "    float s = max(i.params.x, 0.01);\n"
 "    float a = c.a * 0.5 * (1.0 - erf_(d / (s * 1.41421356)));\n"
-"    return float4(c.rgb * a, a);\n"
+"    return float4(c.rgb * a, a) * mask;\n"
 "  } else if (mode == 5) {\n"
 "    float th = bayer8(i.uv);\n"
 "    float k = th >= i.params.x && th < c.a ? i.bcolor.a * clamp(0.5 - d, 0.0, 1.0) : 0.0;\n"
-"    return float4(i.bcolor.rgb * k, k);\n"
+"    return float4(i.bcolor.rgb * k, k) * mask;\n"
 "  }\n"
 "  float cov = clamp(0.5 - d, 0.0, 1.0);\n"
 "  float k = c.a * cov;\n"
-"  return float4(t.rgb * t.a * c.rgb * k, t.a * k);\n"
-"}\n";
+"  return float4(t.rgb * t.a * c.rgb * k, t.a * k) * mask;\n"
+"}\n"
+;
 
 @interface CUIMetalSlot : NSObject
 @property (nonatomic, strong) id<MTLBuffer> vertices, indices;
@@ -367,6 +380,12 @@ static void cui__mtl_draw(CUIMetalWindow *w, id<MTLRenderCommandEncoder> enc, CU
         if (x1 <= x0 || y1 <= y0) continue;
         MTLScissorRect sc = { (NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0) };
         [enc setScissorRect:sc];
+        float globals[4 + 8 * CUI_MAX_ROUNDED_CLIPS] = { (float)fw, (float)fh, (float)c->round_clip_count, 0 };
+        for (int k = 0; k < c->round_clip_count; k++) {
+            memcpy(globals + 4 + k * 4, &c->round_clips[k].rect, sizeof(cui_rect));
+            memcpy(globals + 4 + CUI_MAX_ROUNDED_CLIPS * 4 + k * 4, &c->round_clips[k].radius, sizeof(cui_corners));
+        }
+        [enc setFragmentBytes:globals length:sizeof globals atIndex:1];
         void *tex = (void *)(uintptr_t)(c->texture ? c->texture : dd->font_atlas);
         if (first || tex != bound) {
             id<MTLTexture> live = tex ? w.textures[@((uintptr_t)tex)] : nil;

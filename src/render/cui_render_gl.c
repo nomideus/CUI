@@ -101,6 +101,7 @@ typedef struct {
     GLint_ (CUI_GLAPI *GetUniformLocation)(GLuint_, const GLchar_ *);
     void (CUI_GLAPI *Uniform1i)(GLint_, GLint_);
     void (CUI_GLAPI *Uniform2f)(GLint_, GLfloat_, GLfloat_);
+    void (CUI_GLAPI *Uniform4fv)(GLint_, GLsizei_, const GLfloat_ *);
     void (CUI_GLAPI *BindAttribLocation)(GLuint_, GLuint_, const GLchar_ *);
     void (CUI_GLAPI *ReadPixels)(GLint_, GLint_, GLsizei_, GLsizei_, GLenum_, GLenum_, void *);
     void (CUI_GLAPI *Finish)(void);
@@ -109,7 +110,7 @@ typedef struct {
 struct cui_gl_renderer {
     cui__gl_fns gl;
     GLuint_ program, vao, vbo, ebo;
-    GLint_ u_viewport, u_tex;
+    GLint_ u_viewport, u_tex, u_round_clip;
     bool es;
     bool software;   /* the driver draws on the CPU (llvmpipe, SwiftShader, ...) */
     struct { GLuint_ id; cui_texture_format fmt; int w, h; } *tex;
@@ -140,60 +141,73 @@ static const char *cui__vs_src =
     "}\n";
 
 static const char *cui__fs_src =
-    "in vec2 v_uv;\n"
-    "in vec2 v_local;\n"
-    "flat in vec2 v_half;\n"
-    "flat in vec4 v_radii;\n"
-    "flat in vec2 v_params;\n"
-    "in vec4 v_color;\n"
-    "flat in vec4 v_bcolor;\n"
-    "uniform sampler2D u_tex;\n"
-    "out vec4 frag;\n"
-    "float sd_rrect(vec2 p, vec2 b, vec4 r) {\n"
-    "  float rr = p.x < 0.0 ? (p.y < 0.0 ? r.x : r.w) : (p.y < 0.0 ? r.y : r.z);\n"
-    "  rr = min(rr, min(b.x, b.y));\n"
-    "  vec2 q = abs(p) - b + rr;\n"
-    "  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;\n"
-    "}\n"
-    "float erf_(float x) {\n"
-    "  float s = sign(x); x = abs(x);\n"
-    "  float t = 1.0 / (1.0 + 0.3275911 * x);\n"
-    "  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);\n"
-    "  return s * y;\n"
-    "}\n"
-    "float bayer8(vec2 p) {\n"
-    "  ivec2 q = ivec2(mod(floor(p), 8.0));\n"
-    "  int a = q.x ^ q.y, y = q.y;\n"
-    "  int m = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2);\n"
-    "  return (float(m) + 0.5) / 64.0;\n"
-    "}\n"
-    "void main() {\n"
-    "  int mode = int(v_params.y + 0.5);\n"
-    "  vec4 c = v_color;\n"
-    "  if (mode == 4) { frag = vec4(c.rgb * c.a, c.a); return; }\n"
-    "  if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a); return; }\n"
-    "  float d = sd_rrect(v_local, v_half, v_radii);\n"
-    "  if (mode == 1) {\n"
-    "    float outer = clamp(0.5 - d, 0.0, 1.0);\n"
-    "    float bw = v_params.x;\n"
-    "    float inner = bw > 0.0 ? clamp(0.5 - (d + bw), 0.0, 1.0) : outer;\n"
-    "    float fa = c.a * inner, ba = v_bcolor.a * (outer - inner);\n"
-    "    frag = vec4(c.rgb * fa + v_bcolor.rgb * ba, fa + ba);\n"
-    "  } else if (mode == 2) {\n"
-    "    float s = max(v_params.x, 0.01);\n"
-    "    float a = c.a * 0.5 * (1.0 - erf_(d / (s * 1.41421356)));\n"
-    "    frag = vec4(c.rgb * a, a);\n"
-    "  } else if (mode == 5) {\n"
-    "    float t = bayer8(v_uv);\n"
-    "    float k = t >= v_params.x && t < c.a ? v_bcolor.a * clamp(0.5 - d, 0.0, 1.0) : 0.0;\n"
-    "    frag = vec4(v_bcolor.rgb * k, k);\n"
-    "  } else {\n"
-    "    float cov = clamp(0.5 - d, 0.0, 1.0);\n"
-    "    vec4 t = texture(u_tex, v_uv);\n"
-    "    float k = c.a * cov;\n"
-    "    frag = vec4(t.rgb * t.a * c.rgb * k, t.a * k);\n"
-    "  }\n"
-    "}\n";
+"in vec2 v_uv;\n"
+"in vec2 v_local;\n"
+"flat in vec2 v_half;\n"
+"flat in vec4 v_radii;\n"
+"flat in vec2 v_params;\n"
+"in vec4 v_color;\n"
+"flat in vec4 v_bcolor;\n"
+"uniform sampler2D u_tex;\n"
+"uniform vec4 u_round_clip[7];\n"
+"out vec4 frag;\n"
+"float sd_rrect(vec2 p, vec2 b, vec4 r) {\n"
+"  float rr = p.x < 0.0 ? (p.y < 0.0 ? r.x : r.w) : (p.y < 0.0 ? r.y : r.z);\n"
+"  rr = min(rr, min(b.x, b.y));\n"
+"  vec2 q = abs(p) - b + rr;\n"
+"  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;\n"
+"}\n"
+"float erf_(float x) {\n"
+"  float s = sign(x); x = abs(x);\n"
+"  float t = 1.0 / (1.0 + 0.3275911 * x);\n"
+"  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);\n"
+"  return s * y;\n"
+"}\n"
+"float bayer8(vec2 p) {\n"
+"  ivec2 q = ivec2(mod(floor(p), 8.0));\n"
+"  int a = q.x ^ q.y, y = q.y;\n"
+"  int m = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2);\n"
+"  return (float(m) + 0.5) / 64.0;\n"
+"}\n"
+"float round_coverage(vec2 p) {\n"
+"  float coverage = 1.0;\n"
+"  for (int k = 0; k < 3; ++k) {\n"
+"    if (k >= int(u_round_clip[0].z)) break;\n"
+"    vec4 r = u_round_clip[1 + k];\n"
+"    float d = sd_rrect(p - r.xy - r.zw * 0.5, r.zw * 0.5, u_round_clip[4 + k]);\n"
+"    coverage = min(coverage, clamp(0.5 - d, 0.0, 1.0));\n"
+"  }\n"
+"  return coverage;\n"
+"}\n"
+"void main() {\n"
+"  float mask = round_coverage(vec2(gl_FragCoord.x, u_round_clip[0].y - gl_FragCoord.y));\n"
+"  int mode = int(v_params.y + 0.5);\n"
+"  vec4 c = v_color;\n"
+"  if (mode == 4) { frag = vec4(c.rgb * c.a, c.a) * mask; return; }\n"
+"  if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a) * mask; return; }\n"
+"  float d = sd_rrect(v_local, v_half, v_radii);\n"
+"  if (mode == 1) {\n"
+"    float outer = clamp(0.5 - d, 0.0, 1.0);\n"
+"    float bw = v_params.x;\n"
+"    float inner = bw > 0.0 ? clamp(0.5 - (d + bw), 0.0, 1.0) : outer;\n"
+"    float fa = c.a * inner, ba = v_bcolor.a * (outer - inner);\n"
+"    frag = vec4(c.rgb * fa + v_bcolor.rgb * ba, fa + ba) * mask;\n"
+"  } else if (mode == 2) {\n"
+"    float s = max(v_params.x, 0.01);\n"
+"    float a = c.a * 0.5 * (1.0 - erf_(d / (s * 1.41421356)));\n"
+"    frag = vec4(c.rgb * a, a) * mask;\n"
+"  } else if (mode == 5) {\n"
+"    float t = bayer8(v_uv);\n"
+"    float k = t >= v_params.x && t < c.a ? v_bcolor.a * clamp(0.5 - d, 0.0, 1.0) : 0.0;\n"
+"    frag = vec4(v_bcolor.rgb * k, k) * mask;\n"
+"  } else {\n"
+"    float cov = clamp(0.5 - d, 0.0, 1.0);\n"
+"    vec4 t = texture(u_tex, v_uv);\n"
+"    float k = c.a * cov;\n"
+"    frag = vec4(t.rgb * t.a * c.rgb * k, t.a * k) * mask;\n"
+"  }\n"
+"}\n"
+;
 
 static GLuint_ cui__gl_shader(cui_gl_renderer *r, GLenum_ type, const char *src) {
     const char *prefix = r->es ? "#version 300 es\nprecision highp float;\nprecision highp int;\n" : "#version 330 core\n";
@@ -230,7 +244,7 @@ cui_gl_renderer *cui_gl_create(cui_gl_loader loader) {
     CUI__LOAD(CreateShader); CUI__LOAD(ShaderSource); CUI__LOAD(CompileShader); CUI__LOAD(GetShaderiv);
     CUI__LOAD(GetShaderInfoLog); CUI__LOAD(DeleteShader); CUI__LOAD(CreateProgram); CUI__LOAD(AttachShader);
     CUI__LOAD(LinkProgram); CUI__LOAD(GetProgramiv); CUI__LOAD(GetProgramInfoLog); CUI__LOAD(DeleteProgram);
-    CUI__LOAD(UseProgram); CUI__LOAD(GetUniformLocation); CUI__LOAD(Uniform1i); CUI__LOAD(Uniform2f);
+    CUI__LOAD(UseProgram); CUI__LOAD(GetUniformLocation); CUI__LOAD(Uniform1i); CUI__LOAD(Uniform2f); CUI__LOAD(Uniform4fv);
     CUI__LOAD(BindAttribLocation); CUI__LOAD(ReadPixels); CUI__LOAD(Finish);
     if (missing) {
         fprintf(stderr, "cui: OpenGL function %s not available\n", missing);
@@ -275,6 +289,7 @@ cui_gl_renderer *cui_gl_create(cui_gl_loader loader) {
     }
     r->u_viewport = r->gl.GetUniformLocation(r->program, "u_viewport");
     r->u_tex = r->gl.GetUniformLocation(r->program, "u_tex");
+    r->u_round_clip = r->gl.GetUniformLocation(r->program, "u_round_clip[0]");
     r->gl.GenVertexArrays(1, &r->vao);
     r->gl.GenBuffers(1, &r->vbo);
     r->gl.GenBuffers(1, &r->ebo);
@@ -406,6 +421,12 @@ void cui_gl_render(cui_gl_renderer *r, const cui_draw_data *dd, bool clear) {
         int x1 = (int)ceilf(c->clip.x + c->clip.w), y1 = (int)ceilf(c->clip.y + c->clip.h);
         if (x1 <= x0 || y1 <= y0) continue;
         r->gl.Scissor(x0, H - y1, x1 - x0, y1 - y0);
+        float globals[4 + 8 * CUI_MAX_ROUNDED_CLIPS] = { (float)W, (float)H, (float)c->round_clip_count, 0 };
+        for (int k = 0; k < c->round_clip_count; k++) {
+            memcpy(globals + 4 + k * 4, &c->round_clips[k].rect, sizeof(cui_rect));
+            memcpy(globals + 4 + CUI_MAX_ROUNDED_CLIPS * 4 + k * 4, &c->round_clips[k].radius, sizeof(cui_corners));
+        }
+        r->gl.Uniform4fv(r->u_round_clip, 1 + 2 * CUI_MAX_ROUNDED_CLIPS, globals);
         cui_texture t = c->texture ? c->texture : dd->font_atlas;
         int slot = (int)t - 1;
         GLuint_ tid = (slot >= 0 && slot < r->tex_count) ? r->tex[slot].id : 0;

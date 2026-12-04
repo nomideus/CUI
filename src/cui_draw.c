@@ -5,11 +5,19 @@
 
 static cui_draw_cmd *cui__cmd(cui_ctx *ui) {
     cui_draw_list *dl = &ui->dl;
-    cui_rect clip = dl->clip_stack[dl->clip_depth - 1];
+    int depth = dl->clip_depth - 1;
+    cui_rect clip = dl->clip_overflow ? (cui_rect){0} : dl->clip_stack[depth];
+    int count = dl->round_stack[depth].count;
+    const cui_round_clip *shapes = dl->round_stack[depth].shapes;
     if (dl->cmd_count > 0) {
         cui_draw_cmd *c = &dl->cmd[dl->cmd_count - 1];
-        if (c->texture == dl->cur_tex && memcmp(&c->clip, &clip, sizeof clip) == 0) return c;
-        if (c->index_count == 0) { c->texture = dl->cur_tex; c->clip = clip; return c; }
+        if (c->texture == dl->cur_tex && memcmp(&c->clip, &clip, sizeof clip) == 0 &&
+            c->round_clip_count == count && memcmp(c->round_clips, shapes, (size_t)count * sizeof *shapes) == 0) return c;
+        if (c->index_count == 0) {
+            c->texture = dl->cur_tex; c->clip = clip; c->round_clip_count = count;
+            memcpy(c->round_clips, shapes, (size_t)count * sizeof *shapes);
+            return c;
+        }
     }
     CUI__GROW(ui, dl->cmd, dl->cmd_count, dl->cmd_cap, 1);
     cui_draw_cmd *c = &dl->cmd[dl->cmd_count++];
@@ -17,6 +25,8 @@ static cui_draw_cmd *cui__cmd(cui_ctx *ui) {
     c->texture = dl->cur_tex;
     c->index_offset = (uint32_t)dl->idx_count;
     c->index_count = 0;
+    c->round_clip_count = count;
+    memcpy(c->round_clips, shapes, (size_t)count * sizeof *shapes);
     return c;
 }
 
@@ -25,6 +35,7 @@ void cui__draw_reset(cui_ctx *ui) {
     dl->vtx_count = dl->idx_count = dl->cmd_count = 0;
     dl->clip_depth = 1;
     dl->clip_overflow = 0;
+    dl->round_stack[0].count = 0;
     cui_rect full = { 0, 0, ui->vw * ui->scale, ui->vh * ui->scale };
     dl->clip_stack[0] = full;
     dl->xform_depth = 1;
@@ -61,23 +72,63 @@ static inline cui_color cui__xa(cui_color c, float a) {
     return c;
 }
 
-void cui_push_clip(cui_ctx *ui, cui_rect r) {
-    cui_draw_list *dl = &ui->dl;
-    /* Remember skipped pushes so their pops cannot remove an ancestor. */
-    if (dl->clip_depth >= CUI_COUNTOF(dl->clip_stack)) { dl->clip_overflow++; return; }
+static void cui__clip_limit(cui_draw_list *dl) {
+    if (!dl->clip_limit_reported) {
+        fprintf(stderr, "cui: clip stack limit exceeded; drawing clipped until pop\n");
+        dl->clip_limit_reported = true;
+    }
+}
+
+static cui_rect cui__clip_pixels(cui_ctx *ui, cui_rect r) {
     cui_xform x = cui__xf(ui);
-    float s = ui->scale;
-    cui_rect px = { r.x * s * x.scale + x.ox, r.y * s * x.scale + x.oy, r.w * s * x.scale, r.h * s * x.scale };
-    /* snap to whole pixels outward */
-    float x0 = floorf(px.x), y0 = floorf(px.y), x1 = ceilf(px.x + px.w), y1 = ceilf(px.y + px.h);
-    px.x = x0; px.y = y0; px.w = x1 - x0; px.h = y1 - y0;
-    cui_rect cur = dl->clip_stack[dl->clip_depth - 1];
-    dl->clip_stack[dl->clip_depth++] = cui__rect_intersect(cur, px);
+    float s = ui->scale * x.scale;
+    return (cui_rect){r.x * s + x.ox, r.y * s + x.oy, r.w * s, r.h * s};
+}
+
+/* Every push is balanced even on overflow. Never expose ancestor contents
+ * when a descendant clip cannot be represented. */
+static bool cui__push_clip_pixels(cui_ctx *ui, cui_rect px) {
+    cui_draw_list *dl = &ui->dl;
+    if (dl->clip_depth >= 64 || dl->clip_overflow) {
+        dl->clip_overflow++;
+        cui__clip_limit(dl);
+        return false;
+    }
+    float x0 = floorf(px.x), y0 = floorf(px.y);
+    float x1 = ceilf(px.x + px.w), y1 = ceilf(px.y + px.h);
+    cui_rect bounds = {x0, y0, CUI_MAX(0, x1 - x0), CUI_MAX(0, y1 - y0)};
+    int depth = dl->clip_depth++;
+    dl->clip_stack[depth] = cui__rect_intersect(dl->clip_stack[depth - 1], bounds);
+    dl->round_stack[depth] = dl->round_stack[depth - 1];
+    return true;
+}
+
+void cui_push_clip(cui_ctx *ui, cui_rect r) {
+    cui__push_clip_pixels(ui, cui__clip_pixels(ui, r));
+}
+
+void cui_push_clip_rounded(cui_ctx *ui, cui_rect r, cui_corners radius) {
+    cui_rect px = cui__clip_pixels(ui, r);
+    if (!cui__push_clip_pixels(ui, px)) return;
+    cui_draw_list *dl = &ui->dl;
+    int depth = dl->clip_depth - 1;
+    if (dl->round_stack[depth].count >= CUI_MAX_ROUNDED_CLIPS) {
+        dl->clip_stack[depth] = (cui_rect){0};
+        cui__clip_limit(dl);
+        return;
+    }
+    float s = ui->scale * cui__xf(ui).scale;
+    float maxr = CUI_MAX(0, CUI_MIN(px.w, px.h) * 0.5f);
+    cui_round_clip shape = {px, {
+        CUI_CLAMP(radius.tl * s, 0, maxr), CUI_CLAMP(radius.tr * s, 0, maxr),
+        CUI_CLAMP(radius.br * s, 0, maxr), CUI_CLAMP(radius.bl * s, 0, maxr)
+    }};
+    dl->round_stack[depth].shapes[dl->round_stack[depth].count++] = shape;
 }
 
 void cui_pop_clip(cui_ctx *ui) {
     cui_draw_list *dl = &ui->dl;
-    if (dl->clip_overflow > 0) dl->clip_overflow--;
+    if (dl->clip_overflow) dl->clip_overflow--;
     else if (dl->clip_depth > 1) dl->clip_depth--;
 }
 
@@ -105,6 +156,7 @@ static uint32_t *cui__idx(cui_ctx *ui, int ni) {
 }
 
 static bool cui__clip_rejects(cui_ctx *ui, float x0, float y0, float x1, float y1) {
+    if (ui->dl.clip_overflow) return true;
     cui_rect c = ui->dl.clip_stack[ui->dl.clip_depth - 1];
     return x1 < c.x || y1 < c.y || x0 > c.x + c.w || y0 > c.y + c.h || c.w <= 0 || c.h <= 0;
 }

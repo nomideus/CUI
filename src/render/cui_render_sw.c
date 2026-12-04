@@ -322,8 +322,27 @@ static void cui__blend_run(uint8_t *p, int n, cui__px o, bool bgra, cui__blend_l
     }
 }
 
+/* Uniform coverage for every primitive, including text and border colors.
+ * Intersections use min, so a repeated mask does not darken its AA edge. */
+static CUI__HOT_INLINE float cui__round_coverage(const cui_draw_cmd *cmd, float x, float y) {
+    float coverage = 1.0f;
+    for (int i = 0; i < cmd->round_clip_count; i++) {
+        const cui_round_clip *c = &cmd->round_clips[i];
+        float hw = c->rect.w * 0.5f, hh = c->rect.h * 0.5f;
+        float lx = x - c->rect.x - hw, ly = y - c->rect.y - hh;
+        float r = lx < 0 ? (ly < 0 ? c->radius.tl : c->radius.bl) : (ly < 0 ? c->radius.tr : c->radius.br);
+        /* Most image pixels lie in the fully covered interior. */
+        if (fabsf(lx) <= hw - 0.5f && fabsf(ly) <= hh - 0.5f &&
+            (fabsf(lx) <= hw - r || fabsf(ly) <= hh - r)) continue;
+        float d = cui__sd_rrect(lx, ly, hw, hh, c->radius.tl, c->radius.tr, c->radius.br, c->radius.bl);
+        coverage = CUI_MIN(coverage, cui__sat(0.5f - d));
+        if (coverage <= 0) break;
+    }
+    return coverage;
+}
+
 static void cui__raster_tri(const cui__sw_job *job, const cui_vertex *a, const cui_vertex *b, const cui_vertex *c,
-                            const cui__sw_tex *tex, int cx0, int cy0, int cx1, int cy1) {
+                            const cui_draw_cmd *cmd, const cui__sw_tex *tex, int cx0, int cy0, int cx1, int cy1) {
     float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
     if (fabsf(area) < 1e-8f) return;
     float minx = CUI_MIN(a->x, CUI_MIN(b->x, c->x)), maxx = CUI_MAX(a->x, CUI_MAX(b->x, c->x));
@@ -371,6 +390,8 @@ static void cui__raster_tri(const cui__sw_job *job, const cui_vertex *a, const c
             float w0 = e0 * inv, w1 = e1 * inv, w2 = e2 * inv;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
             if ((w0 == 0 && !tl[0]) || (w1 == 0 && !tl[1]) || (w2 == 0 && !tl[2])) continue;
+            float clip_coverage = cui__round_coverage(cmd, px, py);
+            if (clip_coverage <= 0) continue;
             float cr, cg, cb, ca;
             if (flat_color) {
                 cr = a->color.r / 255.0f; cg = a->color.g / 255.0f; cb = a->color.b / 255.0f; ca = a->color.a / 255.0f;
@@ -420,6 +441,7 @@ static void cui__raster_tri(const cui__sw_job *job, const cui_vertex *a, const c
                     o.r = t.r * cr * k; o.g = t.g * cg * k; o.b = t.b * cb * k; o.a = t.a * k;
                 }
             }
+            o.r *= clip_coverage; o.g *= clip_coverage; o.b *= clip_coverage; o.a *= clip_coverage;
             cui__blend(row + (size_t)x * 4, o, bgra);
         }
     }
@@ -430,7 +452,7 @@ static void cui__raster_tri(const cui__sw_job *job, const cui_vertex *a, const c
  * barycentrics, linear local coordinates and early outs for the interior of
  * rounded rectangles. Returns false when the quad does not qualify. */
 static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const cui_vertex *v1, const cui_vertex *v2,
-                             const cui_vertex *v3, const cui__sw_tex *tex, int cx0, int cy0, int cx1, int cy1) {
+                             const cui_vertex *v3, const cui_draw_cmd *cmd, const cui__sw_tex *tex, int cx0, int cy0, int cx1, int cy1) {
     if (v0->y != v1->y || v1->x != v2->x || v2->y != v3->y || v3->x != v0->x) return false;
     if (v0->x >= v1->x || v0->y >= v3->y) return false;
     if (memcmp(&v0->color, &v1->color, 4) != 0 || memcmp(&v2->color, &v3->color, 4) != 0) return false;
@@ -484,7 +506,7 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
                     if (!t) continue;
                     cov = t / 255.0f;
                 } else cov = cui__sample_r8(tex, v0->u + (px - qx0) * du, vv);
-                float al = ca * cov;
+                float al = ca * cov * cui__round_coverage(cmd, px, py);
                 cui__px o = { cr * al, cg * al, cb * al, al };
                 cui__blend(row + (size_t)x * 4, o, bgra);
             }
@@ -495,7 +517,7 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
          * and do it in one go: fill it when opaque, skip it when clear (a border-only box),
          * blend one color over it otherwise. The loop does the edges. */
         int sx0 = x1, sx1 = x1;
-        if (mode == CUI_SHADE_SOLID || mode == CUI_SHADE_RRECT || mode == CUI_SHADE_SHADOW) {
+        if (!cmd->round_clip_count && (mode == CUI_SHADE_SOLID || mode == CUI_SHADE_RRECT || mode == CUI_SHADE_SHADOW)) {
             if (mode == CUI_SHADE_SOLID) { sx0 = x0; sx1 = x1; }
             else {
                 /* a rounded rectangle: inside its border; a shadow: four blur widths inside the
@@ -522,16 +544,18 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
             if (x == sx0) { x = sx1 - 1; continue; }   /* filled above */
             float px = (float)x + 0.5f;
             float lx = v0->lx + (px - qx0);
+            float clip_coverage = cui__round_coverage(cmd, px, py);
+            if (clip_coverage <= 0) continue;
             cui__px o;
             if (mode == CUI_SHADE_SOLID) {
-                if (ca >= 0.999f) { memcpy(row + (size_t)x * 4, opaque, 4); continue; }
+                if (ca >= 0.999f && clip_coverage >= 1.0f) { memcpy(row + (size_t)x * 4, opaque, 4); continue; }
                 o.r = cr * ca; o.g = cg * ca; o.b = cb * ca; o.a = ca;
             } else if (mode == CUI_SHADE_RRECT) {
                 float ax = fabsf(lx);
                 float inset = bw + 0.5f;
                 bool deep = (ax <= hw - inset - rmax && ay <= hh - inset) || (ax <= hw - inset && ay <= hh - inset - rmax);
                 if (deep) {
-                    if (ca >= 0.999f) { memcpy(row + (size_t)x * 4, opaque, 4); continue; }
+                    if (ca >= 0.999f && clip_coverage >= 1.0f) { memcpy(row + (size_t)x * 4, opaque, 4); continue; }
                     if (ca <= 0.0005f) continue;
                     o.r = cr * ca; o.g = cg * ca; o.b = cb * ca; o.a = ca;
                 } else {
@@ -558,6 +582,7 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
                 float k = ca * cov;
                 o.r = t.r * cr * k; o.g = t.g * cg * k; o.b = t.b * cb * k; o.a = t.a * k;
             }
+            o.r *= clip_coverage; o.g *= clip_coverage; o.b *= clip_coverage; o.a *= clip_coverage;
             cui__blend(row + (size_t)x * 4, o, bgra);
         }
     }
@@ -581,9 +606,9 @@ static void cui__sw_run(cui__sw_job *job) {
             const uint32_t *ix = dd->indices + cmd->index_offset + k;
             if (k + 5 < cmd->index_count && ix[3] == ix[0] && ix[4] == ix[2] && ix[1] == ix[0] + 1 && ix[2] == ix[0] + 2 && ix[5] == ix[0] + 3) {
                 const cui_vertex *q = &dd->vertices[ix[0]];
-                if (cui__raster_quad(job, &q[0], &q[1], &q[2], &q[3], tex, cx0, cy0, cx1, cy1)) { k += 3; continue; }
+                if (cui__raster_quad(job, &q[0], &q[1], &q[2], &q[3], cmd, tex, cx0, cy0, cx1, cy1)) { k += 3; continue; }
             }
-            cui__raster_tri(job, &dd->vertices[ix[0]], &dd->vertices[ix[1]], &dd->vertices[ix[2]], tex, cx0, cy0, cx1, cy1);
+            cui__raster_tri(job, &dd->vertices[ix[0]], &dd->vertices[ix[1]], &dd->vertices[ix[2]], cmd, tex, cx0, cy0, cx1, cy1);
         }
     }
 }
@@ -656,6 +681,8 @@ static void cui__sw_tile_hashes(cui_sw_renderer *r, const cui_draw_data *dd, uin
         const cui_draw_cmd *cmd = &dd->commands[ci];
         cui_texture tid = cmd->texture ? cmd->texture : dd->font_atlas;
         uint64_t ch = cui__sw_hash_bytes(&cmd->clip, sizeof cmd->clip, (uint64_t)tid + 7);
+        ch = cui__sw_hash_bytes(&cmd->round_clip_count, sizeof cmd->round_clip_count, ch);
+        ch = cui__sw_hash_bytes(cmd->round_clips, (size_t)cmd->round_clip_count * sizeof cmd->round_clips[0], ch);
         /* a changed part of this command's texture, in texture pixels */
         int cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
         float tw_px = 1, th_px = 1;
@@ -762,6 +789,10 @@ void cui_sw_render(cui_sw_renderer *r, const cui_draw_data *dd, void *pixels, in
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#if defined(__APPLE__) && defined(__clang__)
+/* stb also compiles its unused HDR writer, whose sprintf is SDK-deprecated. */
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 #endif
 #if defined(_MSC_VER)
 #pragma warning(push)

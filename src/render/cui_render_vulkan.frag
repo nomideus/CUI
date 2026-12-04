@@ -10,6 +10,7 @@ layout(location = 4) flat in vec2 v_params;
 layout(location = 5) in vec4 v_color;
 layout(location = 6) flat in vec4 v_bcolor;
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
+layout(push_constant) uniform Globals { vec4 viewport_count; vec4 clip_rects[3]; vec4 clip_radii[3]; };
 layout(location = 0) out vec4 frag;
 float sd_rrect(vec2 p, vec2 b, vec4 r) {
   float rr = p.x < 0.0 ? (p.y < 0.0 ? r.x : r.w) : (p.y < 0.0 ? r.y : r.z);
@@ -29,30 +30,41 @@ float bayer8(vec2 p) {
   int m = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2);
   return (float(m) + 0.5) / 64.0;
 }
+float round_coverage(vec2 p) {
+  float coverage = 1.0;
+  for (int k = 0; k < 3; ++k) {
+    if (k >= int(viewport_count.z)) break;
+    vec4 r = clip_rects[k];
+    float d = sd_rrect(p - r.xy - r.zw * 0.5, r.zw * 0.5, clip_radii[k]);
+    coverage = min(coverage, clamp(0.5 - d, 0.0, 1.0));
+  }
+  return coverage;
+}
 void main() {
+  float mask = round_coverage(gl_FragCoord.xy);
   int mode = int(v_params.y + 0.5);
   vec4 c = v_color;
-  if (mode == 4) { frag = vec4(c.rgb * c.a, c.a); return; }
-  if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a); return; }
+  if (mode == 4) { frag = vec4(c.rgb * c.a, c.a) * mask; return; }
+  if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a) * mask; return; }
   float d = sd_rrect(v_local, v_half, v_radii);
   if (mode == 1) {
     float outer = clamp(0.5 - d, 0.0, 1.0);
     float bw = v_params.x;
     float inner = bw > 0.0 ? clamp(0.5 - (d + bw), 0.0, 1.0) : outer;
     float fa = c.a * inner, ba = v_bcolor.a * (outer - inner);
-    frag = vec4(c.rgb * fa + v_bcolor.rgb * ba, fa + ba);
+    frag = vec4(c.rgb * fa + v_bcolor.rgb * ba, fa + ba) * mask;
   } else if (mode == 2) {
     float s = max(v_params.x, 0.01);
     float a = c.a * 0.5 * (1.0 - erf_(d / (s * 1.41421356)));
-    frag = vec4(c.rgb * a, a);
+    frag = vec4(c.rgb * a, a) * mask;
   } else if (mode == 5) {
     float t = bayer8(v_uv);
     float k = t >= v_params.x && t < c.a ? v_bcolor.a * clamp(0.5 - d, 0.0, 1.0) : 0.0;
-    frag = vec4(v_bcolor.rgb * k, k);
+    frag = vec4(v_bcolor.rgb * k, k) * mask;
   } else {
     float cov = clamp(0.5 - d, 0.0, 1.0);
     vec4 t = texture(u_tex, v_uv);
     float k = c.a * cov;
-    frag = vec4(t.rgb * t.a * c.rgb * k, t.a * k);
+    frag = vec4(t.rgb * t.a * c.rgb * k, t.a * k) * mask;
   }
 }

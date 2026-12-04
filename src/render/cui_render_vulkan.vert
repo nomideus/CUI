@@ -9,7 +9,7 @@ layout(location = 4) in vec4 a_radii;
 layout(location = 5) in vec2 a_params;
 layout(location = 6) in vec4 a_color;
 layout(location = 7) in vec4 a_bcolor;
-layout(push_constant) uniform Globals { vec2 u_viewport; };
+layout(push_constant) uniform Globals { vec4 viewport_count; vec4 clip_rects[3]; vec4 clip_radii[3]; };
 layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec2 v_local;
 layout(location = 2) flat out vec2 v_half;
@@ -20,5 +20,5 @@ layout(location = 6) flat out vec4 v_bcolor;
 void main() {
   v_uv = a_uv; v_local = a_local; v_half = a_half; v_radii = a_radii;
   v_params = a_params; v_color = a_color; v_bcolor = a_bcolor;
-  gl_Position = vec4(a_pos.x / u_viewport.x * 2.0 - 1.0, a_pos.y / u_viewport.y * 2.0 - 1.0, 0.0, 1.0);
+  gl_Position = vec4(a_pos.x / viewport_count.x * 2.0 - 1.0, a_pos.y / viewport_count.y * 2.0 - 1.0, 0.0, 1.0);
 }

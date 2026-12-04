@@ -675,7 +675,7 @@ static bool cui__vk_device(cui_gpu_renderer *r) {
     li.bindingCount = 1;
     li.pBindings = &binding;
     if (vkCreateDescriptorSetLayout(dev, &li, NULL, &r->set_layout) != VK_SUCCESS) return false;
-    VkPushConstantRange push = { VK_SHADER_STAGE_VERTEX_BIT, 0, 2 * sizeof(float) };
+    VkPushConstantRange push = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, (4 + 8 * CUI_MAX_ROUNDED_CLIPS) * sizeof(float) };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &r->set_layout;
@@ -939,13 +939,11 @@ static bool cui__vk_draw(cui_gpu_renderer *r, const cui__vk_frame *f, const cui_
         memcpy(ix, dd->indices, ibytes);
         int W = (int)r->extent.width, H = (int)r->extent.height;
         VkViewport vp = { 0, 0, (float)dd->width_px, (float)dd->height_px, 0, 1 };
-        float viewport[2] = { (float)dd->width_px, (float)dd->height_px };
         VkDeviceSize voffset = vat;
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf, &voffset);
         vkCmdBindIndexBuffer(cmd, ibuf, iat, VK_INDEX_TYPE_UINT32);
-        vkCmdPushConstants(cmd, r->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof viewport, viewport);
         int bound = -1;
         for (int i = 0; i < dd->command_count; i++) {
             const cui_draw_cmd *c = &dd->commands[i];
@@ -959,6 +957,12 @@ static bool cui__vk_draw(cui_gpu_renderer *r, const cui__vk_frame *f, const cui_
             if (x1 <= x0 || y1 <= y0) continue;
             VkRect2D sc = { { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
             vkCmdSetScissor(cmd, 0, 1, &sc);
+            float globals[4 + 8 * CUI_MAX_ROUNDED_CLIPS] = { (float)dd->width_px, (float)dd->height_px, (float)c->round_clip_count, 0 };
+            for (int k = 0; k < c->round_clip_count; k++) {
+                memcpy(globals + 4 + k * 4, &c->round_clips[k].rect, sizeof(cui_rect));
+                memcpy(globals + 4 + CUI_MAX_ROUNDED_CLIPS * 4 + k * 4, &c->round_clips[k].radius, sizeof(cui_corners));
+            }
+            vkCmdPushConstants(cmd, r->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof globals, globals);
             cui_texture t = c->texture ? c->texture : dd->font_atlas;
             int slot = (int)t - 1;
             if (slot < 0 || slot >= r->tex_count || !r->tex[slot].image) slot = r->none;
