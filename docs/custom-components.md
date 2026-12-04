@@ -43,6 +43,12 @@ if (c.pressed) level = c.mouse.x / c.rect.w;
 
 The user data is shallow-copied (pass `sizeof`), because painting happens at the end of the frame. If it contains pointers to temporary data, use `cui_frame_strdup` or `cui_frame_alloc` to keep the pointed-to data alive through paint. A zero or unrepresentable allocation size returns `NULL` without consuming frame memory. `cui_canvas_result` has `rect`, `hovered`, `pressed`, `clicked` and `mouse`. `rect` is where the canvas was in the previous frame's layout, in window points, and `mouse` is the pointer relative to its top-left corner. The paint callback gets this frame's final rectangle, which differs from `rect` when the canvas moved or resized; for hits kept in window coordinates, use `cui_mouse_pos`. The canvas clips to its rectangle.
 
+### Paint outside the layout box
+
+`cui_canvas_ex` accepts `.paint_outset` in `cui_canvas_opts` for shadows or focus rings outside the canvas rectangle. It is an optional number of points on each side; zero, negative and non-finite values retain the original clip. The callback rectangle, layout, pointer hits and keyboard focus stay unchanged. Ancestor clips, scrolling containers and the viewport still bound the paint. Unclipped ancestors of an opted-in canvas remain traversable when only its outer paint is visible.
+
+The field changes the options struct layout. Rebuild consumers together with this locally patched CUI; an upstream release containing it requires a minor-version ABI change.
+
 ### Keyboard focus
 
 Pass `cui_canvas_ex` the option `.focusable = true` to make the canvas a

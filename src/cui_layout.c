@@ -1008,8 +1008,14 @@ static void cui__paint_node(cui_ctx *ui, int i, cui_rect clip) {
     cui_node *n = &ui->nodes[i];
     cui_rect r = n->rect;
     /* cull nodes outside the clip (and their subtree) */
-    if (!(n->flags & CUI_NF_FLOATING)) {
-        cui_rect vis = cui__rect_intersect(cui__xform_rect(ui, r), clip);
+    if (!(n->flags & CUI_NF_FLOATING) && !n->has_outset_descendant) {
+        cui_rect bounds = r;
+        if (n->paint_outset > 0) {
+            float hw = (r.w * 0.5f + n->paint_outset) * n->scale;
+            float hh = (r.h * 0.5f + n->paint_outset) * n->scale;
+            bounds = (cui_rect){ r.x + r.w * 0.5f - hw + n->tx, r.y + r.h * 0.5f - hh + n->ty, 2 * hw, 2 * hh };
+        }
+        cui_rect vis = cui__rect_intersect(cui__xform_rect(ui, bounds), clip);
         if ((vis.w <= 0 || vis.h <= 0) && !(r.w == 0 || r.h == 0)) return;
     }
     bool xf = n->opacity < 0.999f || n->scale != 1.0f || n->tx != 0 || n->ty != 0;

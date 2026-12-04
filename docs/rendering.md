@@ -50,6 +50,10 @@ All fields except `x, y, u, v, lx, ly, color` are the same for every vertex of a
 
 Dither vertices carry the cell grid in `u, v` (in cells, interpolated), the density in `color.a` (interpolated) and a floor in `border`. Each cell is either the dot color or nothing, so the dither components (the dither progress bar, the pattern meter, dither area fills and the veil) look the same in every renderer. A renderer that skips mode 5 still draws everything else.
 
+## Clip scopes
+
+`cui_push_clip` intersects the current clip, and `cui_pop_clip` restores its parent. The stack stores the viewport and 63 nested clips, including component clips. Excess pushes retain the current clip; their matching pops leave stored ancestors intact. The next frame resets the stack.
+
 ## Reference shader (GLSL 330)
 
 ```glsl

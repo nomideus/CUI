@@ -1152,7 +1152,8 @@ void cui_image_ex(cui_ctx *ui, cui_texture tex, const cui_image_opts *o) {
 typedef struct { cui_paint_fn fn; void *user; bool disabled; } cui__canvas_paint;
 static void cui__paint_canvas(cui_ctx *ui, cui_node *n, void *data) {
     cui__canvas_paint *p = data;
-    cui_push_clip(ui, n->rect);
+    float o = n->paint_outset;
+    cui_push_clip(ui, (cui_rect){ n->rect.x - o, n->rect.y - o, n->rect.w + 2 * o, n->rect.h + 2 * o });
     if (p->disabled) ui->disabled_depth++;   /* the paint callback sees the scope it was built in */
     p->fn(ui, n->rect, p->user);
     if (p->disabled) ui->disabled_depth--;
@@ -1182,6 +1183,15 @@ cui_canvas_result cui_canvas_ex(cui_ctx *ui, const char *id_str, cui_size w, cui
     res.mouse.x = ui->mx - res.rect.x; res.mouse.y = ui->my - res.rect.y;
     int i = cui__leaf(ui, id, w, h);
     cui__mark_interactive(ui, i, flags);
+    float outset = opts && isfinite(opts->paint_outset) && opts->paint_outset > 0 ? opts->paint_outset : 0;
+    ui->nodes[i].paint_outset = outset;
+    /* Unclipped wrappers must stay paintable when only the canvas's outer
+     * pixels are visible. A clipping ancestor bounds those pixels itself. */
+    for (int parent = ui->nodes[i].parent; outset > 0 && parent >= 0; parent = ui->nodes[parent].parent) {
+        cui_node *n = &ui->nodes[parent];
+        if (n->flags & (CUI_NF_CLIP | CUI_NF_SCROLL_X | CUI_NF_SCROLL_Y)) break;
+        n->has_outset_descendant = true;
+    }
     if (paint) {
         cui__canvas_paint *p = cui__frame_alloc(ui, sizeof *p);
         p->fn = paint;

@@ -5122,6 +5122,9 @@ CUI_API void cui_draw_arc(cui_ctx *ui, cui_vec2 center, float radius, float a0, 
 CUI_API void cui_draw_text(cui_ctx *ui, cui_font font, float size, cui_vec2 pos, cui_color color, const char *text, int len);
 CUI_API void cui_draw_icon(cui_ctx *ui, const char *icon, cui_rect r, float size, cui_color color);
 CUI_API void cui_draw_image(cui_ctx *ui, cui_texture tex, cui_rect r, cui_rect uv, cui_corners radius, cui_color tint);
+/* Intersect with the current clip. At most 63 nested clips (including those
+ * used by components) are stored; excess pushes keep the current clip, and
+ * their matching pops leave stored clips intact. Each frame resets the stack. */
 CUI_API void cui_push_clip(cui_ctx *ui, cui_rect r);
 CUI_API void cui_pop_clip(cui_ctx *ui);
 
@@ -5144,6 +5147,8 @@ CUI_API cui_canvas_result cui_canvas(cui_ctx *ui, const char *id, cui_size width
 typedef struct cui_canvas_opts {
     bool focusable;       /* Tab stop; with keyboard focus Enter or Space clicks it */
     bool component_input; /* requires focusable; the host routes keys instead of button activation */
+    float paint_outset;   /* points to paint outside the canvas on each side, still clipped by ancestors;
+                            zero (also negative or non-finite) keeps the canvas clip. Layout and hits do not grow. */
 } cui_canvas_opts;
 CUI_API cui_canvas_result cui_canvas_ex(cui_ctx *ui, const char *id, cui_size width, cui_size height, cui_paint_fn paint, const void *user, size_t user_size, const cui_canvas_opts *opts);
 /* Request focus for a submitted canvas with component_input enabled. The last
