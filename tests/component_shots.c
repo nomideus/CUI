@@ -38,6 +38,20 @@ static void frame_wrap(cui_ctx *ui, void (*body)(cui_ctx *ui)) {
 
 #define SCENE(name) static void body_##name(cui_ctx *ui); static void scene_##name(cui_ctx *ui, int f) { if (f < 0) return; frame_wrap(ui, body_##name); } static void body_##name(cui_ctx *ui)
 
+/* Blue is the stored parent clip; orange must stay inside it after overflow. */
+static void scene_clip_overflow(cui_ctx *ui, int frame) {
+    if (frame < 0) return;
+    cui_rect outer = { 20, 20, 200, 140 }, parent = { 80, 60, 80, 60 };
+    cui_draw_rect(ui, outer, CUI_CORNERS(8), cui_color_of(ui, CUI_COLOR_SURFACE_MUTED));
+    for (int i = 0; i < 62; i++) cui_push_clip(ui, outer);
+    cui_push_clip(ui, parent);
+    cui_push_clip(ui, (cui_rect){ 90, 70, 20, 20 });
+    cui_pop_clip(ui);
+    cui_draw_rect(ui, outer, CUI_CORNERS(0), CUI_RGB(0xff8040));
+    for (int i = 0; i < 63; i++) cui_pop_clip(ui);
+    cui_draw_rect_border(ui, parent, CUI_CORNERS(0), CUI_TRANSPARENT, CUI_RGB(0x50a0ff), 2);
+}
+
 SCENE(buttons) {
     cui_row(ui, .gap = 8, .wrap = true) {
         cui_button(ui, "Primary", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLUS);
@@ -4761,6 +4775,7 @@ SCENE(selection_bar) { cui_column(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENT
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     static const scene scenes[] = {
+        { "clip-overflow", scene_clip_overflow, 240, 180, true },
         { "buttons", scene_buttons, 760, 110, true }, { "segmented", scene_segmented, 420, 110, true },
         { "toggles", scene_toggles, 680, 150, true }, { "slider", scene_slider, 480, 170, true },
         { "inputs", scene_inputs, 680, 230, true }, { "textarea", scene_textarea, 540, 200, false },
