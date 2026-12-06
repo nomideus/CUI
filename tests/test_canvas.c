@@ -4,6 +4,7 @@
  * and through the keyboard; cursor motion is checked from the pixels. */
 #include <cui/cui.h>
 #include <cui/cui_render.h>
+#include "../src/cui_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -712,8 +713,150 @@ static void test_result_card(void) {
     cui_destroy(ui);
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* canvas paint bounds                                                       */
+
+typedef struct {
+    float outset;
+    bool basic, clip, scroll, transformed, child_transform;
+    cui_canvas_result canvas;
+    int clicks;
+} outset_case;
+
+static void paint_outset_probe(cui_ctx *ui, cui_rect r, void *user) {
+    (void)user;
+    cui_draw_rect(ui, (cui_rect){ r.x - 16, r.y - 16, r.w + 32, r.h + 32 },
+                  CUI_CORNERS(0), CUI_RGB(0x00CC00));
+    cui_draw_rect(ui, r, CUI_CORNERS(0), CUI_RGB(0x0044CC));
+}
+
+static void build_outset(cui_ctx *ui, void *user) {
+    outset_case *c = user;
+    cui_column(ui, .width = CUI_PX(90), .height = CUI_PX(80), .pad = 20,
+                   .clip = c->clip, .scroll_y = c->scroll) {
+        if (c->basic) c->canvas = cui_canvas(ui, "outset", CUI_PX(60), CUI_PX(30), paint_outset_probe, NULL, 0);
+        else c->canvas = cui_canvas_ex(ui, "outset", CUI_PX(60), CUI_PX(30), paint_outset_probe, NULL, 0,
+                                       &(cui_canvas_opts){ .paint_outset = c->outset });
+        if (c->canvas.clicked) c->clicks++;
+        cui_box(ui, .id = "after-outset", .width = CUI_PX(10), .height = CUI_PX(10)) {}
+    }
+}
+
+static unsigned char *outset_pixels(cui_ctx *ui) {
+    const cui_draw_data *dd = cui_get_draw_data(ui);
+    unsigned char *px = calloc((size_t)dd->width_px * (size_t)dd->height_px, 4);
+    if (!px) { fprintf(stderr, "out of memory\n"); exit(1); }
+    cui_sw_render(g_sw, dd, px, dd->width_px, dd->height_px, dd->width_px * 4, CUI_SW_RGBA);
+    return px;
+}
+
+static bool outset_green(const unsigned char *px, int width, float scale, float x, float y) {
+    const unsigned char *p = px + ((size_t)(y * scale) * (size_t)width + (size_t)(x * scale)) * 4;
+    return p[0] == 0 && p[1] == 204 && p[2] == 0;
+}
+
+static void test_canvas_outset(void) {
+    printf("canvas: optional paint bounds leave layout and interaction unchanged\n");
+    for (int si = 1; si <= 2; si++) {
+        float scale = (float)si;
+        cui_ctx *ui = new_ctx(200, 160, true);
+        cui_set_viewport(ui, 200, 160, scale);
+        outset_case c = { .basic = true };
+        run(ui, build_outset, &c, 3);
+        cui_rect original = c.canvas.rect, next = cui_get_rect(ui, cui_make_id(ui, "after-outset"));
+        unsigned char *baseline = outset_pixels(ui);
+        static const float defaults[] = { 0, -4, INFINITY, NAN };
+        c.basic = false;
+        for (size_t k = 0; k < sizeof defaults / sizeof defaults[0]; k++) {
+            c.outset = defaults[k];
+            run(ui, build_outset, &c, 2);
+            unsigned char *px = outset_pixels(ui);
+            CHECK(memcmp(baseline, px, (size_t)200 * 160 * si * si * 4) == 0);
+            free(px);
+        }
+        c.outset = 16;
+        run(ui, build_outset, &c, 2);
+        CHECK(memcmp(&original, &c.canvas.rect, sizeof original) == 0);
+        cui_rect after = cui_get_rect(ui, cui_make_id(ui, "after-outset"));
+        CHECK(memcmp(&next, &after, sizeof next) == 0);
+        unsigned char *px = outset_pixels(ui);
+        float x = original.x - 8, y = original.y + 10;
+        CHECK(!outset_green(baseline, 200 * si, scale, x, y));
+        CHECK(outset_green(px, 200 * si, scale, x, y));
+        CHECK(outset_green(px, 200 * si, scale, original.x + original.w + 12, y));
+        free(px);
+        click(ui, build_outset, &c, x, y);
+        CHECK_EQ(c.clicks, 0);
+        CHECK(!c.canvas.hovered);
+        click(ui, build_outset, &c, original.x + 10, y);
+        CHECK_EQ(c.clicks, 1);
+        CHECK(c.canvas.hovered);
+        for (int clipped = 0; clipped < 2; clipped++) {
+            c.clip = clipped == 0; c.scroll = clipped == 1;
+            run(ui, build_outset, &c, 3);
+            px = outset_pixels(ui);
+            CHECK(outset_green(px, 200 * si, scale, x, y));
+            CHECK(!outset_green(px, 200 * si, scale, original.x + original.w + 12, y));
+            free(px);
+        }
+        free(baseline);
+        cui_destroy(ui);
+    }
+}
+
+static void build_outset_offscreen(cui_ctx *ui, void *user) {
+    outset_case *c = user;
+    cui_gap(ui, c->transformed ? 190 : 150);
+    cui_column(ui, .width = CUI_PX(60), .height = CUI_PX(30), .clip = c->clip) {
+        if (c->transformed && !c->child_transform) {
+            ui->nodes[ui->last_node].scale = 2;
+            ui->nodes[ui->last_node].ty = -60;
+        }
+        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
+            if (c->child_transform) {
+                ui->nodes[ui->last_node].scale = 2;
+                ui->nodes[ui->last_node].ty = -60;
+            }
+            cui_canvas_ex(ui, "outside", CUI_PX(60), CUI_PX(30), paint_outset_probe, NULL, 0,
+                          &(cui_canvas_opts){ .paint_outset = c->outset });
+        }
+    }
+}
+
+static void test_canvas_outset_culling(void) {
+    printf("canvas: an offscreen wrapper keeps an outset that reaches the viewport\n");
+    for (int si = 1; si <= 2; si++) {
+        cui_ctx *ui = new_ctx(200, 160, true);
+        cui_set_viewport(ui, 200, 160, (float)si);
+        outset_case c = { .outset = 16 };
+        run(ui, build_outset_offscreen, &c, 2);
+        unsigned char *px = outset_pixels(ui);
+        CHECK(outset_green(px, 200 * si, (float)si, 30, 157));
+        free(px);
+        c.clip = true;
+        run(ui, build_outset_offscreen, &c, 2);
+        px = outset_pixels(ui);
+        CHECK(!outset_green(px, 200 * si, (float)si, 30, 157));
+        free(px);
+        c.clip = false; c.transformed = true;
+        run(ui, build_outset_offscreen, &c, 2);
+        px = outset_pixels(ui);
+        CHECK(outset_green(px, 200 * si, (float)si, 30, 120));
+        free(px);
+        c.child_transform = true;
+        run(ui, build_outset_offscreen, &c, 2);
+        px = outset_pixels(ui);
+        CHECK(outset_green(px, 200 * si, (float)si, 30, 120));
+        free(px);
+        cui_destroy(ui);
+    }
+}
+
 int main(void) {
     g_sw = cui_sw_create();
+    test_canvas_outset();
+    test_canvas_outset_culling();
     test_format_bar();
     test_format_keys();
     test_format_overflow();
