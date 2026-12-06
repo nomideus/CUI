@@ -320,6 +320,15 @@ An app carries only the components it calls, which is why `hello` is a quarter o
 
 To use CUI inside an engine with your own window and renderer, see [Integration](docs/integration.md) and [Rendering](docs/rendering.md). The core only emits triangles.
 
+## Other languages
+
+People have written bindings for other languages. Each lives in its own repository and is maintained by its authors, not by this project:
+
+- **Python:** [cui-py](https://github.com/shakfu/cui-py), written with Cython, with CUI compiled into the extension.
+- **C# and .NET:** [CuiSharp](https://github.com/slaveOftime/CuiSharp).
+
+To write one, [The API as JSON](docs/api-json.md) describes every function, struct and enum in a form a generator can read. Open an issue to have yours listed.
+
 ## Limitations
 
 - **No screen reader support.** There is no accessibility tree yet. This rules CUI out for apps that must be accessible to blind users.

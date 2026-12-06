@@ -60,15 +60,30 @@ static bool cui__layer_is_open_popup_after(cui_ctx *ui, cui_id layer, cui_popup 
     return false;
 }
 
+/** The popup that a popover name refers to. A name that no popup has in the current ID scope
+ * can name the popover whose block is being built, or one around it, by the name it began with. */
+static cui_id cui__popover_name_id(cui_ctx *ui, const char *name) {
+    cui_id id = cui_make_id(ui, name);
+    if (cui__popup_get(ui, id, false)) return id;
+    for (int i = ui->pb_depth - 1; i >= 0; i--) {
+        const cui__popup_build *b = &ui->pb_stack[i];
+        if (cui__make_id_at(ui, name, b->id_depth) == b->id) return b->id;
+    }
+    return id;
+}
+
+/** Opens the popover named id in the current scope, so a block can open a child of the same name. */
 void cui_popover_open(cui_ctx *ui, const char *id) { cui__popup_set(ui, cui_make_id(ui, id), true); }
-void cui_popover_close(cui_ctx *ui, const char *id) { cui__popup_set(ui, cui_make_id(ui, id), false); }
+void cui_popover_close(cui_ctx *ui, const char *id) { cui__popup_set(ui, cui__popover_name_id(ui, id), false); }
+/** Opens the popover named id if it is closed and closes it if it is open. */
 void cui_popover_toggle(cui_ctx *ui, const char *id) {
-    cui_id pid = cui_make_id(ui, id);
+    cui_id pid = cui__popover_name_id(ui, id);
     cui_popup *p = cui__popup_get(ui, pid, true);
     if (p) cui__popup_set(ui, pid, !p->open);
 }
+/** Whether the popover named id is open. */
 bool cui_popover_is_open(cui_ctx *ui, const char *id) {
-    cui_popup *p = cui__popup_get(ui, cui_make_id(ui, id), false);
+    cui_popup *p = cui__popup_get(ui, cui__popover_name_id(ui, id), false);
     return p && p->open;
 }
 
@@ -82,6 +97,8 @@ static void cui__panel_style(cui_ctx *ui, cui_node *n, float pad) {
     n->pad[0] = n->pad[1] = n->pad[2] = n->pad[3] = pad;
 }
 
+/** Begins the panel of popup id beside anchor, handles Escape and presses outside, and opens the
+ * block's id scope. Returns false when the popup is closed and has finished its exit. */
 bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, float width, float pad, float gap, bool menu) {
     cui_popup *p = cui__popup_get(ui, id, false);
     if (!p) return false;
@@ -130,6 +147,7 @@ bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, floa
     b->menu = menu;
     b->item_index = 0;
     b->disabled_pushed = !p->open;
+    b->id_depth = ui->id_depth;
     if (!p->open) cui_push_disabled(ui, true);
     cui_push_id_int(ui, (int)id);
     if (menu) {
@@ -447,6 +465,15 @@ bool cui_select_ex(cui_ctx *ui, const char *id_str, const char *const *items, in
 typedef struct { char text[256]; cui_id anchor, shown; cui_spring t, ox, oy; double last_shown; bool visible, passive; } cui__tooltip_state;
 static cui__tooltip_state *cui__tooltip_get(cui_ctx *ui) { return cui_state(ui, 0x7001717u, sizeof(cui__tooltip_state)); }
 
+/** Copies a tooltip's text, up to 255 bytes, ending before a character that does not fit whole. */
+static void cui__tooltip_set_text(cui__tooltip_state *tt, const char *text) {
+    const int cap = (int)sizeof tt->text - 1;
+    size_t n = strlen(text);
+    int len = n > (size_t)cap ? cui__utf8_cut(text, cap + 1, cap) : (int)n;
+    memcpy(tt->text, text, (size_t)len);
+    tt->text[len] = 0;
+}
+
 /** Hover starts cold until a tooltip has actually appeared. */
 void cui_tooltip(cui_ctx *ui, const char *text) {
     cui_id anchor = ui->last_id;
@@ -461,7 +488,7 @@ void cui_tooltip(cui_ctx *ui, const char *text) {
         bool warm = tt->last_shown > 0 && ui->time - tt->last_shown < 0.4;
         float delay = warm ? 0.0f : 0.55f;
         if (ui->time - ui->hover_start >= delay) {
-            snprintf(tt->text, sizeof tt->text, "%s", text);
+            cui__tooltip_set_text(tt, text);
             tt->anchor = anchor;
             tt->visible = true;
             tt->passive = false;
@@ -486,7 +513,7 @@ void cui__tooltip_passive(cui_ctx *ui, cui_id anchor, const char *text) {
     bool warm = tt->last_shown > 0 && ui->time - tt->last_shown < 0.4;
     float delay = warm ? 0.0f : 0.7f;
     if (ui->time - ui->hover_start >= delay) {
-        snprintf(tt->text, sizeof tt->text, "%s", text);
+        cui__tooltip_set_text(tt, text);
         tt->anchor = anchor;
         tt->visible = true;
         tt->passive = true;
@@ -697,7 +724,6 @@ static bool cui__modal_begin(cui_ctx *ui, cui_id id, const char *title, bool *op
     if (is_open && !persistent && topmost) {
         /* while a text field has focus, the first Esc leaves the field */
         if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && !ui->edit_prev) { *open = false; ui->kpressed[CUI_KEY_ESCAPE] = 0; }
-        if (ui->mreleased[0] && ui->hot == scrim_id && ui->active == scrim_id) *open = false;
     }
     if (is_open && (!ui->modal.id || z > ui->modal.z)) {
         ui->modal = (cui_modal_layer){ id, z };
@@ -705,7 +731,8 @@ static bool cui__modal_begin(cui_ctx *ui, cui_id id, const char *title, bool *op
         if (st->opened == ui->frame && ui->focus_visible) ui->focus = 0;
     }
     if (is_open && kind == 0 && grip) cui__dialog_grip(ui, st, id, scrim_id, grip);
-    cui__interact(ui, scrim_id, 0);
+    cui_interact scrim_r = cui__interact(ui, scrim_id, 0);
+    if (is_open && !persistent && topmost && scrim_r.clicked && !scrim_r.keyboard_activate) *open = false;
     int root = cui__float_begin(ui, id, z, 0, CUI__PLACE_FULL, 0);
     cui_node *rn = &ui->nodes[root];
     rn->id = scrim_id;
@@ -1628,10 +1655,10 @@ int cui_command_palette(cui_ctx *ui, bool *open, const cui_command *cmds, int co
     cui_id scrim_id = id ^ 0x5C819u;
     if (is_open) {
         if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) { *open = false; ui->kpressed[CUI_KEY_ESCAPE] = 0; }
-        if (ui->mreleased[0] && ui->hot == scrim_id && ui->active == scrim_id) *open = false;
     }
+    cui_interact scrim_r = cui__interact(ui, scrim_id, 0);
+    if (is_open && scrim_r.clicked && !scrim_r.keyboard_activate) *open = false;
     is_open = open && *open && !cui_is_disabled(ui);
-    cui__interact(ui, scrim_id, 0);
     if (is_open) ui->modal = (cui_modal_layer){ id, 0x7FFF0000 };
     int root = cui__float_begin(ui, id, 0x7FFF0000, 0, CUI__PLACE_FULL, 0);
     cui_node *rn = &ui->nodes[root];

@@ -24,6 +24,7 @@ void cui__draw_reset(cui_ctx *ui) {
     cui_draw_list *dl = &ui->dl;
     dl->vtx_count = dl->idx_count = dl->cmd_count = 0;
     dl->clip_depth = 1;
+    dl->clip_overflow = 0;
     cui_rect full = { 0, 0, ui->vw * ui->scale, ui->vh * ui->scale };
     dl->clip_stack[0] = full;
     dl->xform_depth = 1;
@@ -69,10 +70,15 @@ void cui_push_clip(cui_ctx *ui, cui_rect r) {
     float x0 = floorf(px.x), y0 = floorf(px.y), x1 = ceilf(px.x + px.w), y1 = ceilf(px.y + px.h);
     px.x = x0; px.y = y0; px.w = x1 - x0; px.h = y1 - y0;
     cui_rect cur = dl->clip_stack[dl->clip_depth - 1];
-    if (dl->clip_depth < 64) dl->clip_stack[dl->clip_depth++] = cui__rect_intersect(cur, px);
+    if (dl->clip_depth < CUI_COUNTOF(dl->clip_stack)) dl->clip_stack[dl->clip_depth++] = cui__rect_intersect(cur, px);
+    else dl->clip_overflow++;   /* drawing stays inside the parent clip until the matching pop */
 }
 
-void cui_pop_clip(cui_ctx *ui) { if (ui->dl.clip_depth > 1) ui->dl.clip_depth--; }
+void cui_pop_clip(cui_ctx *ui) {
+    cui_draw_list *dl = &ui->dl;
+    if (dl->clip_overflow > 0) dl->clip_overflow--;
+    else if (dl->clip_depth > 1) dl->clip_depth--;
+}
 
 static void cui__set_texture(cui_ctx *ui, cui_texture t) { ui->dl.cur_tex = t; }
 

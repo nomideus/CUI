@@ -51,6 +51,27 @@ static void click_at(cui_ctx *ui, build_fn fn, void *user, float x, float y) {
 
 static cui_vec2 center(cui_rect r) { cui_vec2 c = { r.x + r.w / 2, r.y + r.h / 2 }; return c; }
 
+/* `plain` components leave out their own fill and border. The tests draw this backdrop,
+ * which no theme uses, behind them and look for it where the container would cover it. */
+#define PLAIN_BACKDROP CUI_RGB(0xC81EA0)
+
+/** Render the 800 by 600 frame and say whether the pixel at (x, y) is the plain backdrop. */
+static bool shows_backdrop(cui_ctx *ui, float x, float y) {
+    enum { width = 800, height = 600, stride = width * 4 };
+    static unsigned char px[height * stride];
+    cui_sw_render(g_sw, cui_get_draw_data(ui), px, width, height, stride, CUI_SW_RGBA);
+    const unsigned char *p = &px[(int)y * stride + 4 * (int)x];
+    cui_color c = PLAIN_BACKDROP;
+    return p[0] == c.r && p[1] == c.g && p[2] == c.b;
+}
+
+/** Of the left edge's middle (where a border is) and a point 4 in from it (where only the
+ * fill is), how many show the backdrop: 0 with the container, 2 without it. */
+static int backdrop_points(cui_ctx *ui, cui_rect r) {
+    float y = r.y + r.h / 2;
+    return shows_backdrop(ui, r.x, y) + shows_backdrop(ui, r.x + 4, y);
+}
+
 /* ------------------------------------------------------------------------ */
 
 static void test_color(void) {
@@ -536,6 +557,57 @@ static void test_clipboard_api(void) {
     CHECK(cui_get_clipboard_text(bare) != NULL && cui_get_clipboard_text(bare)[0] == '\0');
     CHECK(strcmp(g_clip, "/home/ada/notes.txt") == 0);
     cui_destroy(bare);
+}
+
+/* The clip of the command that holds a fill of this color. */
+static cui_rect clip_of_fill(const cui_draw_data *dd, cui_color c) {
+    for (int k = 0; k < dd->command_count; k++) {
+        const cui_draw_cmd *cmd = &dd->commands[k];
+        for (uint32_t i = 0; i < cmd->index_count; i++) {
+            cui_color v = dd->vertices[dd->indices[cmd->index_offset + i]].color;
+            if (v.r == c.r && v.g == c.g && v.b == c.b && v.a == c.a) return cmd->clip;
+        }
+    }
+    return (cui_rect){ -1, -1, -1, -1 };
+}
+static bool rect_is(cui_rect r, float x, float y, float w, float h) { return r.x == x && r.y == y && r.w == w && r.h == h; }
+
+/* A push past the clip stack's capacity is dropped, and its matching pop must not then pop
+ * the parent: balanced pushes and pops keep drawing inside every ancestor (issue #184). */
+static void test_clip_stack_overflow(void) {
+    printf("clip stack: an overflowing push and its pop keep the parent clip\n");
+    cui_ctx *ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(g_sw) });
+    cui_set_viewport(ui, 100, 100, 1);
+    cui_color inside = CUI_RGB(0xff0000), after = CUI_RGB(0x00ff00), outside = CUI_RGB(0x0000ff);
+    cui_begin_frame(ui, 0);
+    for (int i = 0; i < 62; i++) cui_push_clip(ui, (cui_rect){ 0, 0, 100, 100 });
+    cui_push_clip(ui, (cui_rect){ 10, 10, 20, 20 });      /* the 64th entry fills the stack */
+    cui_push_clip(ui, (cui_rect){ 15, 15, 10, 10 });      /* dropped */
+    cui_push_clip(ui, (cui_rect){ 0, 0, 100, 100 });      /* dropped */
+    cui_draw_rect(ui, (cui_rect){ 0, 0, 100, 100 }, CUI_CORNERS(0), inside);
+    cui_pop_clip(ui);
+    cui_pop_clip(ui);
+    cui_draw_rect(ui, (cui_rect){ 0, 0, 100, 100 }, CUI_CORNERS(0), after);
+    for (int i = 0; i < 63; i++) cui_pop_clip(ui);
+    cui_pop_clip(ui);                                       /* one too many: the viewport stays */
+    cui_draw_rect(ui, (cui_rect){ 0, 0, 100, 100 }, CUI_CORNERS(0), outside);
+    cui_end_frame(ui);
+    const cui_draw_data *dd = cui_get_draw_data(ui);
+    CHECK(rect_is(clip_of_fill(dd, inside), 10, 10, 20, 20));
+    CHECK(rect_is(clip_of_fill(dd, after), 10, 10, 20, 20));
+    CHECK(rect_is(clip_of_fill(dd, outside), 0, 0, 100, 100));
+    /* a frame left with pushes past the capacity does not carry them into the next one */
+    cui_begin_frame(ui, 0);
+    for (int i = 0; i < 70; i++) cui_push_clip(ui, (cui_rect){ 10, 10, 20, 20 });
+    cui_end_frame(ui);
+    cui_begin_frame(ui, 0);
+    cui_push_clip(ui, (cui_rect){ 10, 10, 20, 20 });
+    cui_pop_clip(ui);
+    cui_pop_clip(ui);
+    cui_draw_rect(ui, (cui_rect){ 0, 0, 100, 100 }, CUI_CORNERS(0), outside);
+    cui_end_frame(ui);
+    CHECK(rect_is(clip_of_fill(cui_get_draw_data(ui), outside), 0, 0, 100, 100));
+    cui_destroy(ui);
 }
 
 /* Nav items: the group's highlight follows the selected item, and goes away
@@ -1511,6 +1583,40 @@ static void test_nested_textarea_mixed_wheel(void) {
     run(ui, build_nested_textarea, &a, 1);
     CHECK(rect_of(ui, a.id).x < before_shift.x);
     CHECK_NEAR(rect_of(ui, a.id).y, before_shift.y, 0.01);
+    cui_destroy(ui);
+}
+
+static void build_code_in_page(cui_ctx *ui, void *user) {
+    cui_id *code = user;
+    cui_scroll(ui, .id = "page", .height = CUI_PX(200), .width = CUI_PX(320)) {
+        cui_code_block(ui, "sample", "int main(void) {\n    return printf(\"a line wider than the block, so it scrolls sideways\\n\");\n}\n", .lang = "c");
+        *code = cui_last_id(ui);
+        cui_box(ui, .height = CUI_PX(600)) {}
+    }
+}
+
+/* A trackpad's vertical swipe drifts a little sideways. Over a code block, which scrolls
+ * sideways, the swipe still scrolls the page; a swipe that is mostly sideways scrolls the
+ * code (issue #185). */
+static void test_code_block_wheel_drift(void) {
+    printf("code block: a vertical swipe with sideways drift scrolls the page\n");
+    cui_ctx *ui = new_ctx();
+    cui_id code = 0;
+    run(ui, build_code_in_page, &code, 2);
+    cui_rect before = rect_of(ui, code);
+    cui_input_mouse_move(ui, before.x + before.w / 2, before.y + before.h / 2);
+    run(ui, build_code_in_page, &code, 1);
+    cui_input_scroll(ui, 0.1f, -0.5f);
+    run(ui, build_code_in_page, &code, 2);
+    cui_rect after = rect_of(ui, code);
+    CHECK_NEAR(after.y, before.y - 22, 0.5);
+    CHECK_NEAR(after.x, before.x, 0.01);
+    uint32_t still = frame_hash(ui);
+    cui_input_mouse_move(ui, after.x + after.w / 2, after.y + after.h / 2);
+    cui_input_scroll(ui, -1, 0.1f);
+    run(ui, build_code_in_page, &code, 2);
+    CHECK_NEAR(rect_of(ui, code).y, after.y, 0.01);
+    CHECK(frame_hash(ui) != still);   /* the code moved sideways instead */
     cui_destroy(ui);
 }
 
@@ -3220,6 +3326,40 @@ static void build_table_focus(cui_ctx *ui, void *user) {
 }
 
 /** The focused header and row each draw a ring at their own bounds. */
+typedef struct { bool plain; } plain_data_ctx;
+static void build_plain_data(cui_ctx *ui, void *user) {
+    plain_data_ctx *c = user;
+    static const cui_table_column cols[] = { { "Name" }, { "Size", CUI_PX(80), CUI_TEXT_RIGHT } };
+    cui_column(ui, .pad = 20, .gap = 20, .width = CUI_FILL, .height = CUI_FILL, .bg = PLAIN_BACKDROP) {
+        cui_table(ui, "files", cols, 2, .plain = c->plain) {
+            for (int i = 0; i < 3; i++) {
+                cui_table_row(ui, false);
+                cui_table_cell_text(ui, "notes.md");
+                cui_table_cell_text(ui, "2 KB");
+            }
+        }
+        cui_json_view(ui, "json", "{\"name\": \"cui\", \"tags\": [1, 2, 3], \"ok\": true}", .plain = c->plain);
+    }
+}
+
+/** `plain` leaves out the table's and the JSON viewer's own fill and border; the table's
+ * header band stays. */
+static void test_data_plain(void) {
+    printf("table, JSON viewer: plain leaves out the background\n");
+    for (int plain = 0; plain < 2; plain++) {
+        cui_ctx *ui = new_ctx();
+        cui_input_mouse_leave(ui);
+        plain_data_ctx c = { plain != 0 };
+        run(ui, build_plain_data, &c, 3);
+        cui_rect t = cui_get_rect(ui, cui_make_id(ui, "files")), j = cui_get_rect(ui, cui_make_id(ui, "json"));
+        CHECK(t.w > 700 && t.h > 150 && j.w > 700 && j.h > 60);
+        CHECK(backdrop_points(ui, t) == (plain ? 2 : 0));
+        CHECK(!shows_backdrop(ui, t.x + 4, t.y + 10));   /* the header band */
+        CHECK(backdrop_points(ui, j) == (plain ? 2 : 0));
+        cui_destroy(ui);
+    }
+}
+
 static void test_table_focus(void) {
     printf("table: visible keyboard focus on header and row\n");
     enum { width = 300, height = 124, stride = width * 4 };
@@ -4787,6 +4927,145 @@ static void test_modal_popup_focus_trap(void) {
     cui_destroy(ui);
 }
 
+typedef enum { POPOVER_SELF_CLOSE, POPOVER_SELF_TOGGLE, POPOVER_SELF_FROM_CHILD } popover_self_mode;
+typedef struct {
+    popover_self_mode mode;
+    bool open_inside;          /* cui_popover_is_open(ui, "filters") inside its own block */
+    bool more_open;            /* cui_popover_is_open(ui, "more") where "more" begins */
+    int applied;
+    cui_rect filters, more, apply;
+} popover_self_ctx;
+
+/** The popover example of docs/components.md: Apply closes "filters" by name from inside its
+ * block, or from inside a child popover. */
+static void build_popover_self(cui_ctx *ui, void *u) {
+    popover_self_ctx *t = u;
+    cui_column(ui, .pad = 20) {
+        if (cui_button(ui, "Filters")) cui_popover_toggle(ui, "filters");
+        t->filters = cui_last_rect(ui);
+        cui_popover(ui, "filters", .width = 240) {
+            t->open_inside = cui_popover_is_open(ui, "filters");
+            bool apply = false;
+            if (t->mode == POPOVER_SELF_FROM_CHILD) {
+                if (cui_button(ui, "More")) cui_popover_toggle(ui, "more");
+                t->more = cui_last_rect(ui);
+                t->more_open = cui_popover_is_open(ui, "more");
+                cui_popover(ui, "more") {
+                    apply = cui_button(ui, "Apply");
+                    t->apply = cui_last_rect(ui);
+                    if (apply) cui_popover_close(ui, "filters");   /* inside the child's scope */
+                }
+            } else {
+                apply = cui_button(ui, "Apply");
+                t->apply = cui_last_rect(ui);
+                if (apply && t->mode == POPOVER_SELF_TOGGLE) cui_popover_toggle(ui, "filters");
+                else if (apply) cui_popover_close(ui, "filters");
+            }
+            if (apply) t->applied++;
+        }
+    }
+}
+
+/** Paints the last frame. The caller frees the pixels. */
+static unsigned char *paint_popover_self(cui_ctx *ui) {
+    unsigned char *pixels = malloc((size_t)800 * 600 * 4);
+    if (pixels) cui_sw_render(g_sw, cui_get_draw_data(ui), pixels, 800, 600, 800 * 4, CUI_SW_RGBA);
+    return pixels;
+}
+
+/** Clicks the center of r, then lets a popover that opens settle at its place. */
+static void click_popover_self(cui_ctx *ui, popover_self_ctx *t, cui_rect r) {
+    cui_vec2 c = center(r);
+    click_at(ui, build_popover_self, t, c.x, c.y);
+    run(ui, build_popover_self, t, 10);
+}
+
+/** Opens "filters", clicks Apply, and checks that the window looks as before the popover opened. */
+static void check_popover_self(popover_self_mode mode, const char *what) {
+    printf("  %s\n", what);
+    cui_ctx *ui = new_ctx();
+    popover_self_ctx t = { .mode = mode };
+    run(ui, build_popover_self, &t, 2);
+    unsigned char *closed = paint_popover_self(ui);
+    click_popover_self(ui, &t, t.filters);
+    CHECK(cui_popover_is_open(ui, "filters") && t.open_inside);
+    if (mode == POPOVER_SELF_FROM_CHILD) {
+        click_popover_self(ui, &t, t.more);
+        CHECK(cui_popover_is_open(ui, "filters") && t.more_open);
+    }
+    click_popover_self(ui, &t, t.apply);
+    CHECK(t.applied == 1);
+    CHECK(!cui_popover_is_open(ui, "filters"));
+    cui_input_mouse_move(ui, 0, 0);
+    run(ui, build_popover_self, &t, 30);
+    unsigned char *after = paint_popover_self(ui);
+    CHECK(closed && after && memcmp(closed, after, (size_t)800 * 600 * 4) == 0);
+    free(closed);
+    free(after);
+    cui_destroy(ui);
+}
+
+/** The popover functions reach a popover by its id from inside its block. */
+static void test_popover_closes_itself(void) {
+    printf("overlays: a popover's name reaches it from inside its block\n");
+    check_popover_self(POPOVER_SELF_CLOSE, "cui_popover_close inside the block");
+    check_popover_self(POPOVER_SELF_TOGGLE, "cui_popover_toggle inside the block");
+    check_popover_self(POPOVER_SELF_FROM_CHILD, "cui_popover_close inside a child popover");
+}
+
+typedef struct {
+    bool child_built;
+    bool open_in_block;        /* cui_popover_is_open(ui, "filters") in the outer block */
+    cui_rect filters, parent_button, open_child;
+} popover_twin_ctx;
+
+/** A popover "filters" whose block declares a child popover that is also named "filters". */
+static void build_popover_twin(cui_ctx *ui, void *u) {
+    popover_twin_ctx *t = u;
+    cui_column(ui, .pad = 20) {
+        if (cui_button(ui, "Filters")) cui_popover_toggle(ui, "filters");
+        t->filters = cui_last_rect(ui);
+        cui_popover(ui, "filters", .width = 240) {
+            cui_button(ui, "Parent");
+            t->parent_button = cui_last_rect(ui);
+            t->open_in_block = cui_popover_is_open(ui, "filters");
+            if (cui_button(ui, "Open child")) cui_popover_open(ui, "filters");
+            t->open_child = cui_last_rect(ui);
+            cui_popover(ui, "filters") {
+                t->child_built = true;
+                cui_label(ui, "Child");
+            }
+        }
+    }
+}
+
+/** cui_popover_open inside a block opens a new child of the same name, not the popover around it.
+ * Once the child exists, the name in the block refers to the child, also while it is closed. */
+static void test_popover_opens_same_named_child(void) {
+    printf("overlays: cui_popover_open inside a block opens a same-named child\n");
+    cui_ctx *ui = new_ctx();
+    popover_twin_ctx t = { 0 };
+    run(ui, build_popover_twin, &t, 2);
+    cui_vec2 c = center(t.filters);
+    click_at(ui, build_popover_twin, &t, c.x, c.y);
+    run(ui, build_popover_twin, &t, 10);
+    CHECK(cui_popover_is_open(ui, "filters") && !t.child_built);
+    c = center(t.open_child);
+    click_at(ui, build_popover_twin, &t, c.x, c.y);
+    run(ui, build_popover_twin, &t, 10);
+    CHECK(cui_popover_is_open(ui, "filters"));
+    CHECK(t.child_built && t.open_in_block);
+
+    /* once the child exists, the name in the block means the child, also after it closes */
+    c = center(t.parent_button);
+    click_at(ui, build_popover_twin, &t, c.x, c.y);
+    t.child_built = false;
+    run(ui, build_popover_twin, &t, 10);
+    CHECK(cui_popover_is_open(ui, "filters") && !t.child_built);
+    CHECK(!t.open_in_block);
+    cui_destroy(ui);
+}
+
 typedef struct { char tags[128]; char otp[8]; int max_tags, otp_done, held; cui_id tag_id, otp_id, hold_id; } extras_ctx;
 
 /** Use the same controls for ordinary editing and batched input. */
@@ -6228,6 +6507,35 @@ static void test_gantt_state(void) {
     CHECK(auto_active[2] > auto_active[0]);                                 /* the first series color, blue */
 }
 
+typedef struct { bool plain; cui_cal_event ev[1]; cui_gantt_task tasks[2]; } plain_plan_ctx;
+static void build_plain_plan(cui_ctx *ui, void *user) {
+    plain_plan_ctx *p = user;
+    cui_date week = { 2024, 3, 4 };   /* a week in the past: no today circle or time line */
+    cui_column(ui, .pad = 20, .gap = 20, .width = CUI_FILL, .height = CUI_FILL, .bg = PLAIN_BACKDROP) {
+        cui_week_calendar(ui, "week", week, p->ev, 1, .start_hour = 8, .end_hour = 14, .hour_height = 30, .height = CUI_PX(180), .plain = p->plain);
+        cui_gantt(ui, "plan", p->tasks, 2, week, 20, .day_width = 30, .plain = p->plain);
+    }
+}
+
+/** `plain` leaves out the week calendar's and the gantt chart's own fill and border; the
+ * gantt's header bands stay. */
+static void test_planning_plain(void) {
+    printf("week calendar, gantt: plain leaves out the background\n");
+    for (int plain = 0; plain < 2; plain++) {
+        cui_ctx *ui = new_ctx();
+        cui_input_mouse_leave(ui);
+        plain_plan_ctx p = { plain != 0, { { "Review", NULL, 2, 9, 10, CUI_TONE_VIOLET } },
+                             { { "Research", NULL, 0, 5, 1.0f, 0, -1, false }, { "Build", NULL, 6, 12, 0.4f, 0, 0, false } } };
+        run(ui, build_plain_plan, &p, 3);
+        cui_rect w = cui_get_rect(ui, cui_make_id(ui, "week")), g = cui_get_rect(ui, cui_make_id(ui, "plan"));
+        CHECK(w.w > 700 && w.h > 200 && g.w > 700 && g.h > 100);
+        CHECK(backdrop_points(ui, w) == (plain ? 2 : 0));
+        CHECK(backdrop_points(ui, g) == (plain ? 2 : 0));
+        CHECK(!shows_backdrop(ui, g.x + 4, g.y + 10));   /* the task list's header band */
+        cui_destroy(ui);
+    }
+}
+
 /* draw data and renderer ------------------------------------------------ */
 
 static void build_rect(cui_ctx *ui, void *u) {
@@ -6381,6 +6689,129 @@ static void test_number_roll(void) {
     run(ui, build_roll, &r, 2);
     CHECK(!cui_needs_redraw(ui));
     cui_destroy(ui);
+}
+
+/* tooltips at the 255-byte limit ------------------------------------------ */
+
+/* A 344-byte TrueType font with one square glyph, for U+FFFD. The bundled fonts have no
+ * glyph for it, so the bytes of a cut character draw nothing with them alone. */
+static const unsigned char replacement_glyph_font[] = {
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x40, 0x00, 0x02, 0x00, 0x30, 0x63, 0x6d, 0x61, 0x70,
+    0x00, 0x0d, 0x00, 0x50, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x34, 0x67, 0x6c, 0x79, 0x66,
+    0x5b, 0xd1, 0x56, 0xce, 0x00, 0x00, 0x01, 0x3c, 0x00, 0x00, 0x00, 0x1a, 0x68, 0x65, 0x61, 0x64,
+    0x30, 0x41, 0x63, 0x5b, 0x00, 0x00, 0x00, 0x7c, 0x00, 0x00, 0x00, 0x36, 0x68, 0x68, 0x65, 0x61,
+    0x05, 0xde, 0x02, 0x5a, 0x00, 0x00, 0x00, 0xb4, 0x00, 0x00, 0x00, 0x24, 0x68, 0x6d, 0x74, 0x78,
+    0x03, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x06, 0x6c, 0x6f, 0x63, 0x61,
+    0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x01, 0x34, 0x00, 0x00, 0x00, 0x06, 0x6d, 0x61, 0x78, 0x70,
+    0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0xd8, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0xa9, 0x63, 0x3c, 0x70, 0x5f, 0x0f, 0x3c, 0xf5, 0x00, 0x03, 0x03, 0xe8,
+    0x00, 0x00, 0x00, 0x00, 0xe7, 0x37, 0x8f, 0xda, 0x00, 0x00, 0x00, 0x00, 0xe7, 0x37, 0x8f, 0xe5,
+    0x00, 0x64, 0x00, 0x00, 0x02, 0x58, 0x02, 0xbc, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x20, 0xff, 0x38, 0x00, 0x00, 0x02, 0xbc,
+    0x00, 0x64, 0x00, 0x64, 0x02, 0x58, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xbc, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x14, 0x00, 0x03, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x14, 0x00, 0x04, 0x00, 0x20, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01,
+    0x00, 0x00, 0xff, 0xfd, 0xff, 0xff, 0x00, 0x00, 0xff, 0xfd, 0xff, 0xff, 0x00, 0x04, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x01, 0x00, 0x64,
+    0x00, 0x00, 0x02, 0x58, 0x02, 0xbc, 0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x21, 0x11, 0x64, 0x01,
+    0xf4, 0x02, 0xbc, 0xfd, 0x44, 0x00, 0x00, 0x00,
+};
+
+typedef struct { const char *text; bool label; cui_rect anchor; } tip_limit_ctx;
+/** A button with the text as its tooltip, or a truncated label with the text, and its rect. */
+static void build_tip_limit(cui_ctx *ui, void *u) {
+    tip_limit_ctx *t = u;
+    cui_column(ui, .pad = 20) {
+        if (t->label) {
+            cui_card_begin(ui, &(cui_card_opts){ .id = "row", .pad = 8, .width = CUI_PX(140) });
+            cui_text(ui, t->text, .nowrap = true, .width = CUI_FILL);
+            cui_card_end(ui);
+            t->anchor = cui_last_rect(ui);
+        } else {
+            cui_button(ui, "Anchor");
+            cui_tooltip(ui, t->text);
+            t->anchor = cui_last_rect(ui);
+        }
+    }
+}
+
+/** Hovers the anchor until its tooltip shows, with the replacement glyph as a fallback, and
+ * returns the frame's pixels. The caller frees them. */
+static unsigned char *paint_tip_limit(const char *text, bool label) {
+    enum { width = 800, height = 600, stride = width * 4 };
+    cui_ctx *ui = new_ctx();
+    cui_font replacement = cui_font_load_memory(ui, replacement_glyph_font, sizeof replacement_glyph_font, false);
+    CHECK(replacement >= 0);
+    if (replacement >= 0) cui_font_add_fallback(ui, CUI_FONT_MEDIUM, replacement);
+    tip_limit_ctx t = { text, label, { 0 } };
+    run(ui, build_tip_limit, &t, 2);
+    cui_vec2 c = center(t.anchor);
+    cui_input_mouse_move(ui, c.x, c.y);
+    run(ui, build_tip_limit, &t, 70);
+    unsigned char *pixels = malloc((size_t)height * stride);
+    if (pixels) cui_sw_render(g_sw, cui_get_draw_data(ui), pixels, width, height, stride, CUI_SW_RGBA);
+    else printf("  paint_tip_limit: out of memory\n");
+    cui_destroy(ui);
+    return pixels;
+}
+
+/** Whether two texts paint the same frame as tooltips: a cut character must paint nothing. */
+static bool same_tip_pixels(const char *a, const char *b, bool label) {
+    unsigned char *pa = paint_tip_limit(a, label), *pb = paint_tip_limit(b, label);
+    bool same = pa && pb && memcmp(pa, pb, (size_t)800 * 600 * 4) == 0;
+    free(pa);
+    free(pb);
+    return same;
+}
+
+/** Each case is ASCII up to `ascii` bytes, then one character that crosses the 255-byte limit. */
+static void check_tip_cuts(bool label) {
+    static const struct { int ascii; const char *ch; } cuts[] = {
+        { 254, "\xc3\xa9" },                                                  /* U+00E9, 2 bytes */
+        { 253, "\xe2\x82\xac" }, { 254, "\xe2\x82\xac" },                     /* U+20AC, 3 bytes */
+        { 252, "\xf0\x9f\x98\x80" }, { 253, "\xf0\x9f\x98\x80" }, { 254, "\xf0\x9f\x98\x80" },   /* U+1F600, 4 bytes */
+    };
+    for (size_t i = 0; i < sizeof cuts / sizeof *cuts; i++) {
+        char whole[300], ascii[300];
+        memset(whole, 'a', (size_t)cuts[i].ascii);
+        snprintf(whole + cuts[i].ascii, sizeof whole - (size_t)cuts[i].ascii, "%s", cuts[i].ch);
+        memcpy(ascii, whole, (size_t)cuts[i].ascii);
+        ascii[cuts[i].ascii] = 0;
+        bool same = same_tip_pixels(whole, ascii, label);
+        CHECK(same);
+        if (!same) printf("  %d ASCII bytes and a %d-byte character\n", cuts[i].ascii, (int)strlen(cuts[i].ch));
+    }
+}
+
+/** A tooltip over 255 bytes ends before the character that does not fit whole. */
+static void test_tooltip_utf8_limit(void) {
+    printf("tooltip: the 255-byte limit ends at a whole character\n");
+    /* the fallback font paints U+FFFD, so a cut character would show */
+    CHECK(!same_tip_pixels("Tip \xef\xbf\xbd", "Tip ", false));
+    /* a character that ends at byte 255 still shows */
+    char fits[300], short_tip[300];
+    memset(fits, 'a', 253);
+    snprintf(fits + 253, sizeof fits - 253, "%s", "\xc3\xa9");
+    memcpy(short_tip, fits, 253);
+    short_tip[253] = 0;
+    CHECK(!same_tip_pixels(fits, short_tip, false));
+    check_tip_cuts(false);
+}
+
+/** The whole-text tooltip of a truncated label ends at a whole character too. */
+static void test_label_tooltip_utf8_limit(void) {
+    printf("text: a truncated label's tooltip ends at a whole character\n");
+    /* the label's tooltip shows, and the fallback font paints U+FFFD in it */
+    char marked[48], plain[48];
+    memset(plain, 'a', 40);
+    plain[40] = 0;
+    memcpy(marked, plain, 40);
+    memcpy(marked + 40, "\xef\xbf\xbd", 4);   /* U+FFFD and the terminator */
+    CHECK(!same_tip_pixels(marked, plain, true));
+    check_tip_cuts(true);
 }
 
 /** Drive the hover with explicit frame intervals so the wake can be tested. */
@@ -6741,6 +7172,33 @@ static void test_node_editor_marquee_edge(void) {
     cui_input_key(ui, CUI_KEY_NONE, false, 0);
     CHECK(!a.sel_a && a.sel_c);
     cui_destroy(ui);
+}
+
+typedef struct { bool plain; cui_node_view view; } plain_editor_ctx;
+static void build_plain_editor(cui_ctx *ui, void *user) {
+    plain_editor_ctx *c = user;
+    cui_column(ui, .pad = 20, .width = CUI_FILL, .height = CUI_FILL, .bg = PLAIN_BACKDROP) {
+        if (cui_node_editor_begin(ui, "canvas", &c->view, .height = CUI_PX(300), .no_grid = true, .plain = c->plain)) cui_node_editor_end(ui);
+    }
+}
+
+/** `plain` leaves out the canvas's fill and border but keeps its keyboard focus ring. */
+static void test_node_editor_plain(void) {
+    printf("node editor: plain leaves out the background and keeps the focus ring\n");
+    for (int plain = 0; plain < 2; plain++) {
+        cui_ctx *ui = new_ctx();
+        plain_editor_ctx c;
+        memset(&c, 0, sizeof c);
+        c.plain = plain != 0;
+        run(ui, build_plain_editor, &c, 3);
+        cui_rect r = cui_get_rect(ui, cui_make_id(ui, "canvas"));
+        CHECK(r.w > 700 && r.h == 300);
+        CHECK(backdrop_points(ui, r) == (plain ? 2 : 0));
+        cui_input_key(ui, CUI_KEY_TAB, true, 0); cui_input_key(ui, CUI_KEY_TAB, false, 0);
+        run(ui, build_plain_editor, &c, 2);
+        CHECK(!shows_backdrop(ui, r.x + 2, r.y + r.h / 2));   /* the ring, 1 in from the edge and 2 wide */
+        cui_destroy(ui);
+    }
 }
 
 static void test_node_editor(void) {
@@ -11326,6 +11784,27 @@ static void test_disabled_candlestick_wheel(void) {
     cui_destroy(ui);
 }
 
+/** A keyboard-focused chart keeps its candles and adds the focus ring. */
+static void test_candlestick_focus_ring(void) {
+    printf("candlestick: the focus ring does not replace the chart\n");
+    cui_ctx *ui = new_ctx();
+    candle_wheel_case c = {0};
+    cui_set_viewport(ui, 480, 240, 1);
+    cui_set_reduced_motion(ui, true);
+    for (int i = 0; i < 80; i++) {
+        float value = 100 + (float)(i % 17);
+        c.candles[i] = (cui_candle){ value, value + 3, value - 2, value + 1, 0 };
+    }
+    cui_input_mouse_leave(ui);
+    run(ui, build_candle_wheel, &c, 4);
+    int unfocused = cui_get_draw_data(ui)->vertex_count;
+    CHECK(unfocused > 100);
+    key(ui, build_candle_wheel, &c, CUI_KEY_TAB, 0);
+    run(ui, build_candle_wheel, &c, 2);
+    CHECK(cui_get_draw_data(ui)->vertex_count > unfocused);   /* the candles, plus the ring */
+    cui_destroy(ui);
+}
+
 static void test_candles(void) {
     cui_ctx *ui = new_ctx();
     enum { N = 100000 };
@@ -12746,6 +13225,245 @@ static void test_punctuation_keys(void) {
     cui_destroy(ui);
 }
 
+typedef struct {
+    bool global_press;
+    int inherit_clicks;
+    int press_scope_clicks;
+    int release_scope_clicks;
+    int toggle_events;
+    float scrub_val;
+    int menu_picks;
+    bool menu_open_seen;
+    bool dialog_open;
+    cui_id id_inherit, id_press, id_release, id_toggle, id_scrub, id_menu, id_dialog_panel;
+} click_on_press_ctx;
+
+static void build_click_on_press(cui_ctx *ui, void *u) {
+    click_on_press_ctx *c = u;
+    cui_set_click_on_press(ui, c->global_press);
+    cui_column(ui, .pad = 16, .gap = 8, .width = CUI_FILL) {
+        if (cui_button(ui, "Inherit")) c->inherit_clicks++;
+        c->id_inherit = cui_last_id(ui);
+
+        cui_click_on_press_scope(ui, true) {
+            if (cui_button(ui, "Force Press")) c->press_scope_clicks++;
+            c->id_press = cui_last_id(ui);
+        }
+
+        cui_click_on_press_scope(ui, false) {
+            if (cui_button(ui, "Force Release")) c->release_scope_clicks++;
+            c->id_release = cui_last_id(ui);
+        }
+
+        if (cui_switch(ui, "Global Press", &c->global_press)) {
+            c->toggle_events++;
+            cui_set_click_on_press(ui, c->global_press);
+        }
+        c->id_toggle = cui_last_id(ui);
+
+        cui_scrub(ui, "Scrub", &c->scrub_val, 0, 100, .step = 1);
+        c->id_scrub = cui_last_id(ui);
+
+        c->menu_open_seen = false;
+        cui_menu(ui, "Actions") {
+            c->menu_open_seen = true;
+            if (cui_menu_item(ui, "Run")) c->menu_picks++;
+        }
+        c->id_menu = cui_make_id(ui, "Actions");
+    }
+    cui_dialog(ui, "Modal", &c->dialog_open, .resizable = true) {
+        cui_text(ui, "Dialog body");
+    }
+    c->id_dialog_panel = (cui_make_id(ui, "Modal") ^ 0xD1A106u) ^ 0x9A4Eu;
+}
+
+static void test_click_on_press(void) {
+    printf("interaction: click-on-press global, scope, drag and overlay edge cases\n");
+    cui_ctx *ui = new_ctx();
+    click_on_press_ctx c = { .scrub_val = 50.0f };
+    CHECK(!cui_is_click_on_press(ui));
+    run(ui, build_click_on_press, &c, 2);
+
+    /* Nested scope sanity */
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_set_click_on_press(ui, false);
+    CHECK(!cui_is_click_on_press(ui));
+    cui_click_on_press_scope(ui, true) {
+        CHECK(cui_is_click_on_press(ui));
+        cui_click_on_press_scope(ui, false) {
+            CHECK(!cui_is_click_on_press(ui));
+            cui_click_on_press_scope(ui, true) {
+                CHECK(cui_is_click_on_press(ui));
+            }
+            CHECK(!cui_is_click_on_press(ui));
+        }
+        CHECK(cui_is_click_on_press(ui));
+    }
+    CHECK(!cui_is_click_on_press(ui));
+    cui_end_frame(ui);
+
+    /* Global = false: Inherit waits for release, Force Press fires on press */
+    cui_vec2 p_inh = center(rect_of(ui, c.id_inherit));
+    cui_input_mouse_move(ui, p_inh.x, p_inh.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.inherit_clicks == 0);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.inherit_clicks == 1);
+
+    cui_vec2 p_pre = center(rect_of(ui, c.id_press));
+    cui_input_mouse_move(ui, p_pre.x, p_pre.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.press_scope_clicks == 1);
+    /* Releasing inside must not double-fire */
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.press_scope_clicks == 1);
+
+    /* Global = true: Inherit fires on press, Force Release waits for release */
+    c.global_press = true;
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_move(ui, p_inh.x, p_inh.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.inherit_clicks == 2);
+    /* Dragging off and releasing outside must not fire again */
+    cui_input_mouse_move(ui, 750, 550);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.inherit_clicks == 2);
+    /* Same-frame press + release fires exactly once */
+    cui_input_mouse_move(ui, p_inh.x, p_inh.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.inherit_clicks == 3);
+
+    cui_vec2 p_rel = center(rect_of(ui, c.id_release));
+    cui_input_mouse_move(ui, p_rel.x, p_rel.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.release_scope_clicks == 0);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.release_scope_clicks == 1);
+
+    /* Self-toggling switch: turning global_press OFF on press must NOT re-trigger on release */
+    cui_vec2 p_tog = center(rect_of(ui, c.id_toggle));
+    cui_input_mouse_move(ui, p_tog.x, p_tog.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(!c.global_press);
+    CHECK(c.toggle_events == 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(!c.global_press);
+    CHECK(c.toggle_events == 1);
+
+    /* CUI_IF_DRAG protection: cui_scrub still drags when global_press is true */
+    c.global_press = true;
+    run(ui, build_click_on_press, &c, 1);
+    cui_vec2 p_scr = center(rect_of(ui, c.id_scrub));
+    cui_input_mouse_move(ui, p_scr.x, p_scr.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(!cui_wants_keyboard(ui));
+    cui_input_mouse_move(ui, p_scr.x + 15.0f, p_scr.y);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.scrub_val > 50.0f);
+    CHECK(!cui_wants_keyboard(ui));
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(!cui_wants_keyboard(ui));
+    /* Stationary click on scrub enters edit mode on release */
+    cui_input_mouse_move(ui, p_scr.x, p_scr.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(!cui_wants_keyboard(ui));
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 2);
+    CHECK(cui_wants_keyboard(ui));
+    cui_input_key(ui, CUI_KEY_ESCAPE, true, 0);
+    cui_input_key(ui, CUI_KEY_ESCAPE, false, 0);
+    run(ui, build_click_on_press, &c, 2);
+
+    /* Menu opens on press and stays open */
+    cui_vec2 p_menu = center(rect_of(ui, c.id_menu));
+    cui_input_mouse_move(ui, p_menu.x, p_menu.y);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.menu_open_seen);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.menu_open_seen);
+    cui_input_key(ui, CUI_KEY_ESCAPE, true, 0);
+    cui_input_key(ui, CUI_KEY_ESCAPE, false, 0);
+    run(ui, build_click_on_press, &c, 2);
+
+    /* Dialog scrim closes on press when global_press is true, but border resize does NOT close it */
+    c.dialog_open = true;
+    run(ui, build_click_on_press, &c, 45);   /* let dialog spring settle so resize edge is active */
+    cui_rect dp = rect_of(ui, c.id_dialog_panel);
+    CHECK(dp.w > 100 && dp.h > 40);
+    /* Press right edge to resize: must stay open */
+    cui_input_mouse_move(ui, dp.x + dp.w + 2.0f, dp.y + dp.h * 0.5f);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.dialog_open);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(c.dialog_open);
+    /* Press far on scrim: closes immediately on press */
+    cui_input_mouse_move(ui, 8.0f, 8.0f);
+    run(ui, build_click_on_press, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_click_on_press, &c, 1);
+    CHECK(!c.dialog_open);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_click_on_press, &c, 1);
+
+    cui_destroy(ui);
+
+    /* A kanban card can start a drag: dragging it is not a click, a click lands on release */
+    ui = new_ctx();
+    cui_set_viewport(ui, 900, 800, 1);
+    cui_set_click_on_press(ui, true);
+    plan_ctx a;
+    memset(&a, 0, sizeof a);
+    a.cols[0][0] = 1; a.cols[0][1] = 2; a.len[0] = 2;
+    a.cols[1][0] = 4; a.len[1] = 1;
+    run(ui, build_plan, &a, 3);
+    cui_rect k1 = rect_of(ui, a.card_ids[1]), k4 = rect_of(ui, a.card_ids[4]);
+    drag2(ui, build_plan, &a, k1.x + 40, k1.y + 20, k4.x + 60, k4.y + k4.h + 20, 8);
+    CHECK(a.moved && a.mv.card == 1 && !a.clicked);
+    kb_move(&a);
+    a.moved = false;
+    run(ui, build_plan, &a, 2);
+    cui_rect k2 = rect_of(ui, a.card_ids[2]);
+    cui_input_mouse_move(ui, k2.x + 30, k2.y + 20);
+    run(ui, build_plan, &a, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_plan, &a, 1);
+    CHECK(!a.clicked);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_plan, &a, 1);
+    CHECK(a.clicked && !a.moved);
+    cui_destroy(ui);
+}
+
 /** Share one software renderer across the test contexts and return a failing
  * exit status to CTest if any check in the suite fails. */
 int main(void) {
@@ -12767,6 +13485,7 @@ int main(void) {
     test_copy_button_focus();
     test_nav_highlight();
     test_clipboard_api();
+    test_clip_stack_overflow();
     test_clock_step_bound();
     test_toggles_and_slider();
     test_text_input();
@@ -12785,6 +13504,7 @@ int main(void) {
     test_focus_scope_canvas();
     test_nested_focus();
     test_nested_textarea_mixed_wheel();
+    test_code_block_wheel_drift();
     test_canvas_rail_wheel();
     test_number_edit_commit();
     test_searchable_select_reopen();
@@ -12829,6 +13549,7 @@ int main(void) {
     test_data_grid_home_range();
     test_table_focus();
     test_table_reveal_row();
+    test_data_plain();
     test_sort_descending_first();
     test_filter_handoff();
     test_tree_table();
@@ -12843,6 +13564,7 @@ int main(void) {
     test_dials();
     test_candles();
     test_disabled_candlestick_wheel();
+    test_candlestick_focus_ring();
     test_month();
     test_tour();
     test_photo();
@@ -12861,6 +13583,7 @@ int main(void) {
     test_planning_drag_interrupted();
     test_node_editor();
     test_node_editor_marquee_edge();
+    test_node_editor_plain();
     test_disabled_node_editor_wheel();
     test_board();
     test_board_modes();
@@ -12902,6 +13625,8 @@ int main(void) {
     test_focus_id();
     test_focus_trap();
     test_modal_popup_focus_trap();
+    test_popover_closes_itself();
+    test_popover_opens_same_named_child();
     test_tag_limit_batch();
     test_tag_remove_keeps_hidden();
     test_extras();
@@ -12921,15 +13646,19 @@ int main(void) {
     test_sankey_node_colors();
     test_sankey_link_click();
     test_gantt_state();
+    test_planning_plain();
     test_renderer();
     test_scroll_fade();
     test_pretty_wrap();
     test_truncated_tooltip();
     test_tooltip_hover_delay();
+    test_tooltip_utf8_limit();
+    test_label_tooltip_utf8_limit();
     test_truncated_tooltip_covered();
     test_number_roll();
     test_long_number_roll();
     test_punctuation_keys();
+    test_click_on_press();
     test_stress();
     test_atlas_pressure();
     cui_sw_destroy(g_sw);

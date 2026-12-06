@@ -191,6 +191,15 @@ int cui__utf8_next(const char *s, int len, int pos) {
     return pos;
 }
 
+/** The length of the first len bytes of s cut to at most max bytes, ending before a
+ * character that would not fit whole. s must hold more than max bytes when len > max. */
+int cui__utf8_cut(const char *s, int len, int max) {
+    if (len <= max) return len;
+    int n = max;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    return n;
+}
+
 int cui__display_len(const char *label) {
     if (!label) return 0;
     const char *p = strstr(label, "##");
@@ -464,11 +473,17 @@ static void cui__state_gc(cui_ctx *ui) {
 /* Identity                                                                 */
 /* ------------------------------------------------------------------------ */
 
-static cui_id cui__seed(cui_ctx *ui) { return ui->id_depth ? ui->id_stack[ui->id_depth - 1] : 0x9E3779B9u; }
+/** The seed of the id scope that was current while the ID stack was depth entries deep. */
+static cui_id cui__seed_at(cui_ctx *ui, int depth) { return depth > 0 ? ui->id_stack[depth - 1] : 0x9E3779B9u; }
+static cui_id cui__seed(cui_ctx *ui) { return cui__seed_at(ui, ui->id_depth); }
 
-cui_id cui_make_id(cui_ctx *ui, const char *str) {
+cui_id cui_make_id(cui_ctx *ui, const char *str) { return cui__make_id_at(ui, str, ui->id_depth); }
+
+/** The id cui_make_id gave str while the ID stack was depth entries deep. depth is at most
+ * the current depth. */
+cui_id cui__make_id_at(cui_ctx *ui, const char *str, int depth) {
     const char *keep = str ? strstr(str, "###") : NULL;   /* "Label###id": the id ignores the visible part */
-    return cui__hash_str(keep ? keep : str, cui__seed(ui));
+    return cui__hash_str(keep ? keep : str, cui__seed_at(ui, depth));
 }
 
 void cui_push_id(cui_ctx *ui, const char *str) {
@@ -495,6 +510,16 @@ void cui_push_disabled(cui_ctx *ui, bool d) {
 }
 void cui_pop_disabled(cui_ctx *ui) {
     if (ui->disabled_n > 0 && ui->disabled_stack[--ui->disabled_n]) ui->disabled_depth--;
+}
+void cui_set_click_on_press(cui_ctx *ui, bool enabled) { ui->click_on_press = enabled; }
+bool cui_is_click_on_press(cui_ctx *ui) {
+    return ui->click_on_press_n > 0 ? ui->click_on_press_stack[ui->click_on_press_n - 1] : ui->click_on_press;
+}
+void cui_push_click_on_press(cui_ctx *ui, bool enabled) {
+    if (ui->click_on_press_n < 32) ui->click_on_press_stack[ui->click_on_press_n++] = enabled;
+}
+void cui_pop_click_on_press(cui_ctx *ui) {
+    if (ui->click_on_press_n > 0) ui->click_on_press_n--;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -816,7 +841,9 @@ static void cui__compute_hot(cui_ctx *ui) {
     /* the wheel goes to the innermost scroll area that can move that way, so a
      * sideways strip (tabs, a board) inside a page does not swallow the page scroll */
     bool shift = (ui->mods & CUI_MOD_SHIFT) != 0;
-    bool want_x = ui->scroll_dx != 0 || (shift && ui->scroll_dy != 0);
+    /* by the larger axis: a trackpad's vertical swipe drifts a little sideways, and that drift
+     * must not hand the swipe to a code block or other sideways strip under the pointer */
+    bool want_x = (ui->scroll_dx != 0 && fabsf(ui->scroll_dx) >= fabsf(ui->scroll_dy)) || (shift && ui->scroll_dy != 0);
     bool want_y = ui->scroll_dy != 0 && !want_x;
     uint32_t wheel = !shift && ui->scroll_dy != 0
         ? (ui->scroll_dy > 0 ? CUI_HIT_WHEEL_UP : CUI_HIT_WHEEL_DOWN) : 0;
@@ -961,7 +988,7 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
     memset(&r, 0, sizeof r);
     if (cui_is_disabled(ui)) {
         if (ui->focus == id) ui->focus = 0;
-        if (ui->active == id) ui->active = 0;
+        if (ui->active == id) { ui->active = 0; ui->active_clicked = false; }
         return r;
     }
     if (flags & CUI_IF_FOCUSABLE) {
@@ -974,19 +1001,25 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
         if (ui->focus_next_request == id) { ui->focus = id; ui->focus_next_request = 0; }
     }
     bool hovered = ui->hot == id && (ui->active == 0 || ui->active == id);
+    bool click_on_press = cui_is_click_on_press(ui) && !(flags & CUI_IF_DRAG);
     r.hovered = hovered;
     if (hovered && ui->mpressed[CUI_MOUSE_LEFT]) {
         ui->active = id;
+        ui->active_clicked = false;
         if (flags & CUI_IF_FOCUSABLE) { ui->focus = id; ui->focus_visible = false; }
         else if (!(flags & CUI_IF_KEEP_FOCUS)) { ui->focus = 0; }
         if (ui->click_count >= 2) r.double_clicked = true;
+        if (click_on_press) {
+            r.clicked = true;
+            ui->active_clicked = true;
+        }
     }
     if (hovered && ui->mpressed[CUI_MOUSE_RIGHT]) r.right_clicked = true;
     r.active = ui->active == id;
     r.pressed = r.active && (ui->mdown[CUI_MOUSE_LEFT] || ui->mpressed[CUI_MOUSE_LEFT]) && (hovered || (flags & CUI_IF_DRAG));
     if (ui->active == id && ui->mreleased[CUI_MOUSE_LEFT]) {
         r.released = true;
-        if (hovered) r.clicked = true;
+        if (hovered && !ui->active_clicked) r.clicked = true;
     }
     r.focused = ui->focus == id;
     if (r.focused && (flags & CUI_IF_COMPONENT_INPUT)) ui->component_input.focus_owner = id;
@@ -1116,7 +1149,7 @@ void cui_begin_frame(cui_ctx *ui, float dt) {
     ui->focus_scope_depth = 0;
 
     cui__compute_hot(ui);
-    if (ui->active && !ui->mdown[0] && !ui->mreleased[0] && !ui->mpressed[0]) ui->active = 0;
+    if (ui->active && !ui->mdown[0] && !ui->mreleased[0] && !ui->mpressed[0]) { ui->active = 0; ui->active_clicked = false; }
 
     /* Tab navigation (uses last frame's focus order; stays inside an open modal).
      * Ctrl+Tab is left to the app: it switches documents, as in a browser. */
@@ -1137,6 +1170,7 @@ void cui_begin_frame(cui_ctx *ui, float dt) {
     ui->auto_counter[0] = 0;
     ui->disabled_depth = 0;
     ui->disabled_n = 0;
+    ui->click_on_press_n = 0;
     ui->layer_depth = 0;
     ui->current_layer = 0;
     ui->last_node = -1;

@@ -351,9 +351,11 @@ bool cui_table_begin_ex(cui_ctx *ui, const char *id_str, const cui_table_column 
     int wrap = cui__node_new(ui, id);
     cui_node *wn = &ui->nodes[wrap];
     wn->w = CUI_FILL; wn->self_align = CUI_ALIGN_STRETCH;
-    wn->border = 1; wn->border_color = CUI_C(ui, BORDER);
-    wn->radius = CUI_CORNERS(ui->theme.radius_control);
-    wn->bg = CUI_C(ui, SURFACE);
+    if (!o->plain) {   /* plain: the app draws what is behind the table */
+        wn->border = 1; wn->border_color = CUI_C(ui, BORDER);
+        wn->radius = CUI_CORNERS(ui->theme.radius_control);
+        wn->bg = CUI_C(ui, SURFACE);
+    }
     wn->flags |= CUI_NF_CLIP;
     if (o->height.kind) wn->h = o->height;
     cui__open(ui, wrap);
@@ -368,7 +370,7 @@ bool cui_table_begin_ex(cui_ctx *ui, const char *id_str, const cui_table_column 
     int xs = cui__scroll_begin_ex(ui, id ^ 0x7AB1E5u, &xb, true);
     ui->nodes[xs].flags &= ~(uint32_t)CUI_NF_SCROLL_Y;
     /* the edge with more columns past it fades, so a phone shows the table goes on */
-    ((cui_scroll_state *)cui_state(ui, id ^ 0x7AB1E5u, sizeof(cui_scroll_state)))->fade = ui->nodes[wrap].bg;
+    ((cui_scroll_state *)cui_state(ui, id ^ 0x7AB1E5u, sizeof(cui_scroll_state)))->fade = o->plain ? cui__backdrop(ui) : ui->nodes[wrap].bg;
     int content = cui__node_new(ui, 0);
     cui_node *ct = &ui->nodes[content];
     ct->pref_hint = min_w;
@@ -383,7 +385,7 @@ bool cui_table_begin_ex(cui_ctx *ui, const char *id_str, const cui_table_column 
     hn->pad[1] = hn->pad[3] = 8;
     hn->bg = CUI_C(ui, SURFACE_MUTED);
     hn->w = CUI_FILL;
-    hn->radius.tl = hn->radius.tr = ui->theme.radius_control - 1;
+    if (!o->plain) hn->radius.tl = hn->radius.tr = ui->theme.radius_control - 1;   /* inside the frame's corners */
     cui__open(ui, head);
     for (int k = 0; k < ncols; k++) {
         const cui_table_column *c = &cols[k];
