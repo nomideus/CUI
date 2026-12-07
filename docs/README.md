@@ -18,6 +18,8 @@
 16. [How CUI is built](architecture.md): the frame lifecycle and where things live, for people changing the library
 17. [Contributing](CONTRIBUTING.md): reporting issues and submitting changes, for people and AI agents
 
+Fork development: [wgpu-native integration design](wgpu-native.md) and [development roadmap](wgpu-roadmap.md) (planned, not implemented).
+
 To browse this guide with every component running live, run `web/tools/serve.sh` (see [`web/README.md`](../web/README.md)).
 
 The API itself is documented inline in [`include/cui/cui.h`](../include/cui/cui.h), [`cui_app.h`](../include/cui/cui_app.h) and [`cui_render.h`](../include/cui/cui_render.h). On the [site](https://yappologistic.github.io/CUI/), each component's page lists its options and the structs it takes and returns, and the [function reference](https://yappologistic.github.io/CUI/#/reference) lists every public function. For tools that work with CUI, such as designers and language bindings, `tools/export_api.py` writes the whole API as JSON: [The API as JSON](api-json.md).
