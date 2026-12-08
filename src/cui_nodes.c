@@ -2120,7 +2120,7 @@ bool cui_board_begin_ex(cui_ctx *ui, const char *id_str, cui_node_view *view, co
         /* no zoom during a resize: its edges follow the pointer's travel from the press, at the press's zoom */
         if (st->mode != BD_RESIZE) cui__nc_wheel(ui, &b->v, cui__bd_scroll_id(b->id));
         /* the keys are not the board's while a popup or a modal it is not in covers it */
-        bool covered = cui__keys_covered(ui) || (ui->prev_modal.id && !cui__layer_in_modal(ui, ui->current_layer, ui->prev_modal.id));
+        bool covered = cui__keys_covered(ui) || (ui->prev_modal.id && !cui__layer_in_modal(ui, ui->current_layer, ui->prev_modal.id, false));
         if (focus_mine && !ui->edit_prev && !covered) cui__bd_keys(ui, b, prev);
     }
     if (st->frame_all && b->v.has_rect) {

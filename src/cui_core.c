@@ -486,17 +486,19 @@ cui_id cui__make_id_at(cui_ctx *ui, const char *str, int depth) {
     return cui__hash_str(keep ? keep : str, cui__seed_at(ui, depth));
 }
 
-void cui_push_id(cui_ctx *ui, const char *str) {
-    cui_id id = cui_make_id(ui, str);
+/* Past the stack's capacity a push is only counted: ids keep the deepest seed until its pop. */
+static void cui__push_id_value(cui_ctx *ui, cui_id id) {
     if (ui->id_depth < CUI_ID_STACK) { ui->auto_counter[ui->id_depth] = 0; ui->id_stack[ui->id_depth++] = id; }
+    else ui->id_overflow++;
 }
 
-void cui_push_id_int(cui_ctx *ui, int v) {
-    cui_id id = cui__hash(&v, sizeof v, cui__seed(ui));
-    if (ui->id_depth < CUI_ID_STACK) { ui->auto_counter[ui->id_depth] = 0; ui->id_stack[ui->id_depth++] = id; }
-}
+void cui_push_id(cui_ctx *ui, const char *str) { cui__push_id_value(ui, cui_make_id(ui, str)); }
+void cui_push_id_int(cui_ctx *ui, int v) { cui__push_id_value(ui, cui__hash(&v, sizeof v, cui__seed(ui))); }
 
-void cui_pop_id(cui_ctx *ui) { if (ui->id_depth > 0) ui->id_depth--; }
+void cui_pop_id(cui_ctx *ui) {
+    if (ui->id_overflow > 0) ui->id_overflow--;
+    else if (ui->id_depth > 0) ui->id_depth--;
+}
 
 cui_id cui_last_id(cui_ctx *ui) { return ui->last_id; }
 cui_rect cui_last_rect(cui_ctx *ui) { return cui__prev_rect(ui, ui->last_id); }
@@ -505,11 +507,14 @@ bool cui_last_hovered(cui_ctx *ui) { return ui->last_id && ui->hot == ui->last_i
 
 bool cui_is_disabled(cui_ctx *ui) { return ui->disabled_depth > 0; }
 void cui_push_disabled(cui_ctx *ui, bool d) {
-    if (ui->disabled_n < 32) ui->disabled_stack[ui->disabled_n++] = d;
-    if (d) ui->disabled_depth++;
+    if (ui->disabled_n < CUI_COUNTOF(ui->disabled_stack)) {
+        ui->disabled_stack[ui->disabled_n++] = d;
+        if (d) ui->disabled_depth++;
+    } else ui->disabled_overflow++;   /* the scope around it holds until the matching pop */
 }
 void cui_pop_disabled(cui_ctx *ui) {
-    if (ui->disabled_n > 0 && ui->disabled_stack[--ui->disabled_n]) ui->disabled_depth--;
+    if (ui->disabled_overflow > 0) ui->disabled_overflow--;
+    else if (ui->disabled_n > 0 && ui->disabled_stack[--ui->disabled_n]) ui->disabled_depth--;
 }
 void cui_set_click_on_press(cui_ctx *ui, bool enabled) { ui->click_on_press = enabled; }
 bool cui_is_click_on_press(cui_ctx *ui) {
@@ -881,12 +886,14 @@ static void cui__compute_hot(cui_ctx *ui) {
     }
 }
 
-/* A popup has its own layer but stays in the Tab scope of its modal. */
-bool cui__layer_in_modal(cui_ctx *ui, cui_id layer, cui_id modal) {
+/* A popup has its own layer but stays in the Tab scope of its modal. A closed popup leaves
+ * that scope; with closed_popups it still counts, for as long as its record keeps its parent
+ * (a few frames after it closes). */
+bool cui__layer_in_modal(cui_ctx *ui, cui_id layer, cui_id modal, bool closed_popups) {
     for (int depth = 0; depth <= ui->popup_count; depth++) {
         if (layer == modal) return true;
         cui_popup *popup = cui__popup_get(ui, layer, false);
-        if (!popup || !popup->open) return false;
+        if (!popup || (!popup->open && !closed_popups)) return false;
         layer = popup->parent_layer;
     }
     return false;
@@ -900,7 +907,7 @@ static void cui__keyboard_tab(cui_ctx *ui, cui_id tab_owner) {
         for (int i = 0; i < ui->prev_focus_count; i++) {
             const cui__focus_entry *entry = &ui->prev_focus_order[i];
             if (ui->prev_modal.id) {
-                if (!cui__layer_in_modal(ui, entry->layer, ui->prev_modal.id)) continue;
+                if (!cui__layer_in_modal(ui, entry->layer, ui->prev_modal.id, false)) continue;
             } else if (entry->scope.inactive || entry->scope.id != ui->prev_active_focus_scope) continue;
             if (entry->id == ui->focus) cur = n;
             cand[n++] = i;
@@ -927,7 +934,7 @@ bool cui_component_has_input(cui_ctx *ui, cui_id id) {
     cui_modal_layer modal = ui->in_frame ? ui->prev_modal : ui->modal;
     for (int i = 0; i < count; i++) if (order[i].id == id && order[i].component_input) {
         cui_id layer = order[i].layer;
-        if (modal.id && !cui__layer_in_modal(ui, layer, modal.id)) return false;
+        if (modal.id && !cui__layer_in_modal(ui, layer, modal.id, false)) return false;
         int z = layer == modal.id ? modal.z : 0;
         for (int p = 0; p < ui->popup_count; p++)
             if (ui->popups[p].id == layer) z = ui->popups[p].z;
@@ -1169,9 +1176,11 @@ void cui_begin_frame(cui_ctx *ui, float dt) {
     ui->float_count = 0;
     ui->parent_depth = 0;
     ui->id_depth = 0;
+    ui->id_overflow = 0;
     ui->auto_counter[0] = 0;
     ui->disabled_depth = 0;
     ui->disabled_n = 0;
+    ui->disabled_overflow = 0;
     ui->click_on_press_n = 0;
     ui->click_on_press_overflow = 0;
     ui->layer_depth = 0;

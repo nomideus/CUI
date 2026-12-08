@@ -477,8 +477,9 @@ typedef struct cui_modal_layer {
     int z;
 } cui_modal_layer;
 cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags);
-/* the layer is the modal's, or a popup opened from inside it (cui_core.c) */
-bool cui__layer_in_modal(cui_ctx *ui, cui_id layer, cui_id modal);
+/* the layer is the modal's, or a popup opened from inside it, open or with closed_popups also
+ * one that has just closed (cui_core.c) */
+bool cui__layer_in_modal(cui_ctx *ui, cui_id layer, cui_id modal, bool closed_popups);
 void cui__mark_interactive(cui_ctx *ui, int node, int flags);
 void cui__set_cursor(cui_ctx *ui, cui_cursor c);
 void cui__wakeup_after(cui_ctx *ui, float seconds);
@@ -572,9 +573,11 @@ struct cui_ctx {
 
     /* ids */
     cui_id id_stack[CUI_ID_STACK]; int id_depth;
+    int id_overflow;   /* pushes past the stack: their pops must not pop a parent */
     int auto_counter[CUI_ID_STACK];
     int disabled_depth;
     bool disabled_stack[32]; int disabled_n;
+    int disabled_overflow;   /* pushes past the stack: their pops must not pop a parent */
     bool click_on_press;
     bool click_on_press_stack[32]; int click_on_press_n;
     int click_on_press_overflow;   /* skipped scopes still need matching pops */
