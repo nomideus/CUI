@@ -438,7 +438,7 @@ cui_dialog(ui, "Edit profile", &open, .description = "Changes are visible to you
 }
 ```
 
-Tab and Shift-Tab cycle through the dialog and its open popovers, including nested popovers.
+Tab and Shift-Tab cycle through the dialog and its open popovers, including nested popovers. When the dialog closes, the focus goes back to the control that had it when the dialog opened, as the WAI-ARIA dialog pattern asks, so a keyboard user carries on from where they were; its focus ring shows again if the keyboard was used last. The focus does not go back when your code or the user moved it out of the dialog, when that control is no longer built or is disabled, or when another dialog is open over it, as when a button closes this dialog and opens the next.
 
 Modal: the scrim blocks everything behind it. Esc, the close button or a click on the scrim close it, unless `persistent`. Options: `description`, `width` (440), `no_close_button`, `persistent`, `draggable`, `resizable`. Opens with a fade and a scale from 0.96, closes faster than it opens.
 
@@ -464,7 +464,7 @@ Content scrolls.
 
 `open` is your `bool`: the sheet shows while it is true, and the close button, a click on the dimmed window behind and the close key set it to false. Call `cui_sheet` on every frame, not inside the `if` that opens it. The block runs while the sheet is on screen, which includes the slide out after `open` turns false. `side` is `CUI_SIDE_RIGHT` (the default), `CUI_SIDE_LEFT`, `CUI_SIDE_BOTTOM` or `CUI_SIDE_TOP`. `size` is the width in points for a left or right sheet and the height for a top or bottom one; it defaults to 400. `description` adds a line under the title, and the title is also the sheet's identity. Use a sheet for detail beside the page, and a dialog for a short decision.
 
-Keyboard: Tab stays inside the open sheet, and Esc closes it.
+Keyboard: Tab stays inside the open sheet, and Esc closes it. Closing it gives the focus back to the control that had it, as a dialog does.
 
 ## Toast
 
@@ -672,7 +672,36 @@ cui_table(ui, "orders", cols, 3, .sort = &sort, .selectable = true, .height = CU
 
 Cells hold any components. Clicking a sortable header updates `sort` (column and direction); you sort your data. A click on another column sorts by it low to high, or high to low for a column with `descending_first`, as counts, sizes and dates are read; a click on the sorted column reverses it. With `height` the body scrolls under a fixed header, and `cui_table_reveal_row(ui, i)` between the table's begin and end keeps row `i` (counted in `cui_table_row` calls, from 0) in view with the least movement, as [`cui_scroll_reveal`](layout.md#scrolling) does for a list: call it on the frame the selection changes. When the container is narrower than the fixed columns plus 96 points for each flexible one, the table scrolls sideways instead of squeezing cells. `plain` leaves out the table's own surface, border and rounded corners, so it sits on whatever you draw behind it; the header band, the row lines and the focus rings stay, and the sideways fade takes the color of the nearest opaque background around the table. Options: `sort`, `height`, `striped`, `compact`, `selectable`, `plain`.
 
-Keyboard: Tab reaches sortable headers and selectable rows, with a ring on the focused item. Enter or Space sorts by the focused header. For arrow keys through rows use the [data grid](components-more.md#data-grid-and-filter-bar).
+Group header rows fold the rows under them. `cui_table_group_row(ui, &open)` begins a row as `cui_table_row` does, with a chevron at the start of its first cell; the cells you add after it hold the group's name and its totals, in the same columns as its rows. Add the group's rows only while `open` is true.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/components/table-groups-dark.png"><img src="images/components/table-groups.png" alt="Table with group rows"></picture>
+
+```c
+static bool open[3] = { true, false, true };
+cui_table(ui, "targets", cols, 4, .striped = true, .height = CUI_FILL) {
+    for (int g = 0; g < ngroups; g++) {
+        cui_table_group_row(ui, &open[g]);
+        cui_table_cell(ui);
+        cui_text(ui, groups[g].name, .font = CUI_FONT_MEDIUM, .nowrap = true);
+        cui_text(ui, groups[g].size_text, .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+        cui_table_cell(ui);                                   /* no version for a group */
+        cui_table_cell_textf(ui, "%d", groups[g].open_issues);  /* totals in the same columns */
+        cui_table_cell_textf(ui, "%d", groups[g].fixable);
+        if (!open[g]) continue;
+        for (int i = groups[g].first; i < groups[g].first + groups[g].count; i++) {
+            cui_table_row(ui, false);
+            cui_table_cell_text(ui, targets[i].name);
+            cui_table_cell_text(ui, targets[i].version);
+            cui_table_cell_textf(ui, "%d", targets[i].open_issues);
+            cui_table_cell_textf(ui, "%d", targets[i].fixable);
+        }
+    }
+}
+```
+
+A click on the row, Enter or Space toggles `open`, and the call returns true on the frame it changes. A group row takes no row number: `cui_table_reveal_row` counts only `cui_table_row` calls, however many group rows come before (the rows of a closed group, which you leave out, are not counted either). The stripes start again after each group row, so a group's first row is always the light one. A group row always takes keyboard focus, whether or not the table is `selectable`, and is never drawn selected. Its label, which rows belong to it and their order stay with you: sort inside each group as you would sort the whole table. `disabled` keeps a group row from folding or taking focus.
+
+Keyboard: Tab reaches sortable headers, selectable rows and group rows, with a ring on the focused item. Enter or Space sorts by the focused header, or folds or unfolds the focused group row; on a group row Right opens and Left closes, the other way round in a right-to-left layout, where the chevron mirrors too. For arrow keys through rows use the [data grid](components-more.md#data-grid-and-filter-bar).
 
 ## List and tree
 
