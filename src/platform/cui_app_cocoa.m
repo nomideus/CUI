@@ -210,22 +210,31 @@ static cui_key cui__mac_key(NSEvent *e) {
 - (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
 @end
 
-/* An empty application-defined event, posted to end a wait in nextEventMatchingMask:
- * that has no event of its own to return (a quit from the Dock or by Apple event). */
+/** An empty application-defined event, posted to end a wait in nextEventMatchingMask:
+ * that has no event of its own to return: a quit from the Dock or by Apple event, or
+ * cui_app_wake from another thread (postEvent:atStart: may be called from any thread). */
 static void cui__mac_wake(void) {
     NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
                                       timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
     [NSApp postEvent:wake atStart:NO];
 }
 
+/** Supply an autorelease pool on worker threads that do not use AppKit. */
+void cui__plat_wake(cui_app *app) {
+    (void)app;
+    @autoreleasepool { cui__mac_wake(); }
+}
+
 @implementation CUIPlat
-- (BOOL)windowShouldClose:(NSWindow *)w { (void)w; self.app->running = false; return NO; }
+/** Let the app handle the close request while it still owns the window. */
+- (BOOL)windowShouldClose:(NSWindow *)w { (void)w; cui__app_request_close(self.app); return NO; }
 /* Quit from the menu, Cmd-Q, the Dock or AppleScript ends cui_app_run (or makes cui_app_frame
- * return false) the way closing the window does, so the code after it runs. AppKit's default
- * would call exit() from inside the event loop. SDL2 and GLFW answer the same way. */
+ * return false) the way closing the window does, so the code after it runs; an app that
+ * intercepts close requests gets it as one. AppKit's default would call exit() from inside
+ * the event loop. SDL2 and GLFW answer the same way. */
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    self.app->running = false;
+    cui__app_request_close(self.app);
     cui__mac_wake();
     return NSTerminateCancel;
 }

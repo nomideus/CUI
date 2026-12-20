@@ -73,6 +73,7 @@ typedef struct cui__ios_event {
 static pthread_mutex_t cui__ios_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cui__ios_wake = PTHREAD_COND_INITIALIZER;
 static cui__ios_event *cui__ios_head, *cui__ios_tail;
+static bool cui__ios_woken;   /* cui_app_wake since the last wait */
 
 static void cui__ios_post(cui__ios_event *e) {
     e->next = NULL;
@@ -535,6 +536,15 @@ static void cui__ios_text_input_rect(void *user, cui_rect caret) {
 
 /* ---- wait: give the app thread's time to the OS, then drain pending input ---- */
 
+void cui__plat_wake(cui_app *app) {
+    (void)app;
+    pthread_mutex_lock(&cui__ios_lock);
+    cui__ios_woken = true;
+    pthread_cond_signal(&cui__ios_wake);
+    pthread_mutex_unlock(&cui__ios_lock);
+}
+
+/* A signal sent before the wait needs a predicate of its own. */
 void cui__plat_wait(cui_app *app, double timeout) {
     struct timespec ts;
     bool timed = timeout > 0;
@@ -547,12 +557,13 @@ void cui__plat_wait(cui_app *app, double timeout) {
     pthread_mutex_lock(&cui__ios_lock);
     /* events can land between the last drain and this wait: only sleep
      * while the queue is actually empty, and re-check after each wakeup */
-    while (timeout < 0 && !cui__ios_head) pthread_cond_wait(&cui__ios_wake, &cui__ios_lock);
+    while (timeout < 0 && !cui__ios_head && !cui__ios_woken) pthread_cond_wait(&cui__ios_wake, &cui__ios_lock);
     if (timed) {
-        while (timeout > 0 && !cui__ios_head) {
+        while (timeout > 0 && !cui__ios_head && !cui__ios_woken) {
             if (pthread_cond_timedwait(&cui__ios_wake, &cui__ios_lock, &ts) == ETIMEDOUT) break;
         }
     }
+    cui__ios_woken = false;
     pthread_mutex_unlock(&cui__ios_lock);
     cui__ios_drain(app->ui);
 }

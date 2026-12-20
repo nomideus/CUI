@@ -31,7 +31,7 @@ Those keep a tree of widgets, and they are far more mature. They have screen rea
 
 - **Screen readers.** There is no accessibility tree. Blind users cannot use a CUI app.
 - **All of the keyboard.** Most components work from the keyboard and each page lists the keys. Some still need a pointer, such as the rating and the reorderable list; the [README](../README.md#limitations) lists them.
-- **Complex scripts everywhere.** Arabic-script shaping and bidirectional text are an optional, experimental build option for static text, and editing such text is not supported. CJK needs a fallback font that you add.
+- **Complex scripts everywhere.** Arabic-script shaping and bidirectional text are an optional, experimental build option for static text, and editing such text is not supported. CJK draws once you call `cui_font_add_system_fallback` or set `cui_ctx_desc.load_system_cjk`; the built-in fonts stay Latin-only so that apps without CJK text don't pay for the face.
 - **Inline input-method composition.** The text being composed shows in the system's window, not in the field.
 - **Android and iOS, fully.** Their backends are experimental: they build with the NDK and Xcode and map touch to the mouse, but have had little testing on devices. See [Getting started](getting-started.md).
 

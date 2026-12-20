@@ -260,6 +260,7 @@ cui_ctx *cui_create(const cui_ctx_desc *desc) {
     ui->toast_next_handle = 1;
     cui__theme_init(ui, d.theme, d.accent);
     cui__fonts_init(ui, !d.no_default_fonts);
+    if (d.load_system_cjk) cui_font_add_system_fallback(ui);
     return ui;
 }
 
@@ -1232,6 +1233,8 @@ void cui_end_frame(cui_ctx *ui) {
     cui__state_gc(ui);
     cui__fonts_upload(ui);
 
+    while (ui->dl.cmd_count > 0 && ui->dl.cmd[ui->dl.cmd_count - 1].index_count == 0)
+        ui->dl.cmd_count--;
     cui_draw_data *dd = &ui->draw_data;
     dd->vertices = ui->dl.vtx;
     dd->vertex_count = ui->dl.vtx_count;
@@ -1243,6 +1246,8 @@ void cui_end_frame(cui_ctx *ui) {
     dd->height_px = (int)(ui->vh * ui->scale + 0.5f);
     dd->clear_color = ui->theme.colors[CUI_TOKEN_BACKGROUND];
     dd->font_atlas = ui->atlas_tex;
+    dd->scroll_blits = ui->dl.scroll_blits;
+    dd->scroll_blit_count = ui->dl.scroll_blit_count;
     cui_id owner = ui->component_input.focus_owner;
     cui_id request = ui->component_input.focus_request;
     if (owner || request) {

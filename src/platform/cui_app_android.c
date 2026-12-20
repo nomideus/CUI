@@ -518,6 +518,8 @@ void cui__plat_metrics(cui_app *app, float *w, float *h, float *scale, int *fb_w
     *h = (float)a->height / a->scale;
 }
 
+void cui__plat_wake(cui_app *app) { ALooper_wake(cui__a(app)->act->looper); }
+
 void cui__plat_wait(cui_app *app, double timeout) {
     cui__android *a = cui__a(app);
     int events = 0;

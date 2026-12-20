@@ -13,6 +13,7 @@
  * the window, a window title drawn in the built-in title bar, and placing the window (Wayland
  * has no window positions). Built with -DCUI_PLATFORM=wayland, instead of the X11 backend. */
 #include "cui_platform.h"
+#include "cui_wake_pipe.h"
 
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -101,6 +102,7 @@ typedef struct cui__wl_output {
 typedef struct cui__wl {
     cui_app *app;
     struct wl_display *dpy;
+    int wake[2];
     struct wl_registry *registry;
     struct wl_compositor *compositor;
     uint32_t compositor_version;
@@ -505,6 +507,7 @@ static void cui__wl_toggle_maximized(cui__wl *w) {
     else xdg_toplevel_set_maximized(w->toplevel);
 }
 
+/** Handle pointer buttons on the client-side title bar and resize borders. */
 static void cui__wl_decoration_button(cui__wl *w, uint32_t serial, uint32_t button, bool down) {
     if (w->over == CUI__WL_OVER_BORDER) {
         if (down && button == 0x110) xdg_toplevel_resize(w->toplevel, w->seat, serial, cui__wl_border_edge(w));
@@ -526,7 +529,7 @@ static void cui__wl_decoration_button(cui__wl *w, uint32_t serial, uint32_t butt
         return;
     }
     if (over && over == w->bar_pressed) {
-        if (over == 1) w->app->running = false;
+        if (over == 1) cui__app_request_close(w->app);
         else if (over == 2) cui__wl_toggle_maximized(w);
         else xdg_toplevel_set_minimized(w->toplevel);
     }
@@ -1105,11 +1108,12 @@ static void cui__wl_toplevel_configure(void *data, struct xdg_toplevel *t, int32
     }
 }
 
+/** Forward the compositor's close request to the app. */
 static void cui__wl_toplevel_close(void *data, struct xdg_toplevel *t) {
     cui__wl *w = data;
     w->events++;
     (void)t;
-    w->app->running = false;
+    cui__app_request_close(w->app);
 }
 
 static const struct xdg_toplevel_listener cui__wl_toplevel_listener = { cui__wl_toplevel_configure, cui__wl_toplevel_close };
@@ -1205,15 +1209,20 @@ static bool cui__wl_pump(cui__wl *w, double timeout, bool for_frame) {
             if (until < 0) until = 0;
             if (ms < 0 || until < ms) ms = until;
         }
-        struct pollfd pfd = { wl_display_get_fd(w->dpy), (short)(POLLIN | (unsent ? POLLOUT : 0)), 0 };
-        int ready = poll(&pfd, 1, ms);
-        if (ready > 0 && (pfd.revents & POLLIN)) {
+        struct pollfd fds[] = {
+            { wl_display_get_fd(w->dpy), (short)(POLLIN | (unsent ? POLLOUT : 0)), 0 },
+            { for_frame ? -1 : w->wake[0], POLLIN, 0 },
+        };
+        int ready = poll(fds, 2, ms);
+        if (ready > 0 && (fds[0].revents & POLLIN)) {
             if (wl_display_read_events(w->dpy) < 0) return false;
         } else {
             wl_display_cancel_read(w->dpy);
-            if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP))) return false;
+            if (ready > 0 && (fds[0].revents & (POLLERR | POLLHUP))) return false;
         }
         if (wl_display_dispatch_pending(w->dpy) < 0) return false;
+        bool woke = ready > 0 && (fds[1].revents & POLLIN);
+        if (woke) cui__wake_pipe_drain(w->wake);
         if (w->repeat_key && w->repeat_rate > 0 && cui__plat_now() >= w->repeat_at) {
             cui__wl_key_event(w, w->repeat_key, true);
             w->repeat_at += 1.0 / w->repeat_rate;
@@ -1221,9 +1230,11 @@ static bool cui__wl_pump(cui__wl *w, double timeout, bool for_frame) {
             w->events++;
         }
         news = for_frame ? !w->frame : w->events != events;
-        if (news || timeout == 0 || (timeout > 0 && cui__plat_now() - start >= timeout)) return true;
+        if (woke || news || timeout == 0 || (timeout > 0 && cui__plat_now() - start >= timeout)) return true;
     }
 }
+
+void cui__plat_wake(cui_app *app) { cui__wake_pipe_post(cui__wl_of(app)->wake); }
 
 void cui__plat_wait(cui_app *app, double timeout) {
     cui__wl *w = cui__wl_of(app);
@@ -1275,6 +1286,7 @@ static void cui__wl_destroy(cui__wl *w) {
     if (w->compositor) wl_compositor_destroy(w->compositor);
     if (w->registry) wl_registry_destroy(w->registry);
     if (w->dpy) { wl_display_flush(w->dpy); wl_display_disconnect(w->dpy); }
+    cui__wake_pipe_close(w->wake);
     free(w->clip_owned);
     free(w->clip_read);
     free(w);
@@ -1287,6 +1299,7 @@ bool cui__plat_init(cui_app *app) {
     cui__wl_error[0] = 0;
     w->dpy = wl_display_connect(NULL);
     if (!w->dpy) { snprintf(cui__wl_error, sizeof cui__wl_error, "no compositor to connect to"); fprintf(stderr, "cui: wayland: %s\n", cui__wl_error); free(w); return false; }
+    if (!cui__wake_pipe_open(w->wake)) { wl_display_disconnect(w->dpy); free(w); return false; }
     w->xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     w->repeat_rate = 25; w->repeat_delay_ms = 400;
     w->registry = wl_display_get_registry(w->dpy);

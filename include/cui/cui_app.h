@@ -111,6 +111,11 @@ typedef struct cui_app_desc {
      * bar stays and cui_title_bar is a bar without window buttons.
      * Default: the system's title bar. */
     bool custom_title_bar;
+    /* Load the CJK font the system has and make it a fallback of the text roles, as
+     * cui_ctx_desc.load_system_cjk does for cui_create. Off by default: the face takes
+     * 17 to 20 MB of memory and up to about 10 ms of startup.
+     * Default: off. */
+    bool load_system_cjk;
 } cui_app_desc;
 
 CUI_API cui_app *cui_app_create(const cui_app_desc *desc);
@@ -129,16 +134,40 @@ CUI_API void cui_app_destroy(cui_app *app);
 CUI_API bool cui_app_frame(cui_app *app);
 CUI_API cui_ctx *cui_app_ui(cui_app *app);
 
+/* The one app function another thread may call: ends the window thread's wait in
+ * cui_app_frame, so a result a worker published is drawn without waiting for input. Wakes
+ * that come before the next frame begins share that frame. The app must outlive the call:
+ * join the worker before cui_app_destroy. NULL is ignored. */
+CUI_API void cui_app_wake(cui_app *app);
+
 /* Creates the app, calls frame() until the window closes, destroys it. */
 CUI_API int cui_app_run(const cui_app_desc *desc, void (*frame)(cui_ctx *ui, void *user), void *user);
 /* As cui_app_run, with the startup options of cui_app_create_with_backdrop. */
 CUI_API int cui_app_run_with_backdrop(const cui_app_desc *desc, cui_window_backdrop backdrop, uint8_t backdrop_opacity,
                                       void (*frame)(cui_ctx *ui, void *user), void *user);
+/* The loop form's frame function for the time the system holds the loop, as it does while
+ * the user drags the window's edge on Windows and macOS (and with the SDL3 backend). CUI
+ * begins a frame, calls frame(ui, user) and presents it, so the content follows the new
+ * size instead of stretching the last frame. Pass the function the loop builds its
+ * components with: live frames are ordinary frames, and components frame leaves out lose
+ * their state during a long drag. NULL, the default, shows the last frame again;
+ * cui_app_run sets its own frame function here. cui_app_frame called from frame
+ * returns whether the app runs and starts no frame; frame must not destroy the app. Call
+ * on the window thread. */
+CUI_API void cui_app_set_live_frame(cui_app *app, void (*frame)(cui_ctx *ui, void *user), void *user);
 
 /* The functions below take NULL for "the app that is running", which is how a
  * cui_app_run callback reaches its window: cui_app_quit(NULL). */
 /* Ends the loop after the current frame: cui_app_frame returns false, cui_app_run returns. */
 CUI_API void cui_app_quit(cui_app *app);
+/* Lets the app ask before the window closes, for unsaved work. With intercept on, a request
+ * to close (the close button, Alt+F4, Cmd-Q, cui_title_bar's close button) keeps the loop
+ * running; cui_app_close_requested then returns true once, and cui_app_quit closes. Turning
+ * it off drops a pending request. Call on the window thread. */
+CUI_API void cui_app_set_intercept_close(cui_app *app, bool intercept);
+/* True once after a close request while interception is on; requests before the call
+ * count as one. */
+CUI_API bool cui_app_close_requested(cui_app *app);
 CUI_API void cui_app_set_title(cui_app *app, const char *title);
 /* Switches between the native caption (false) and a caption drawn with
  * cui_title_bar (true) on the existing window. Call on the window thread. If

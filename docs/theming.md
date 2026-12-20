@@ -97,6 +97,8 @@ cui_font_add_fallback(ui, CUI_FONT_BODY, cjk);      /* missing glyphs come from 
 cui_font_add_fallback(ui, CUI_FONT_MEDIUM, cjk);
 ```
 
+For the CJK font the system already has, `cui_font_add_system_fallback(ui)` loads it and adds it to the body, medium, display and mono roles in one call; see [Text in other languages](integration.md#text-in-other-languages).
+
 Text is rasterized with subpixel positioning and kerning at the exact pixel size of the display, so it stays crisp at 100%, 150% and 200%.
 
 ## Motion
